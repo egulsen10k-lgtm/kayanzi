@@ -1874,17 +1874,21 @@
     // Fullscreen toggle
     const fsBtn = document.getElementById('fullscreen-toggle');
     if (fsBtn) {
-      const vp = document.getElementById('main-viewport') || document.documentElement;
+      // Portalled dialogs and the Studio are outside the driving canvas subtree.
+      const fullscreenRoot = document.documentElement;
       const updateFsIcon = () => {
         fsBtn.textContent = document.fullscreenElement ? '✕' : '⛶';
         fsBtn.title = document.fullscreenElement ? 'Exit fullscreen' : 'Fullscreen';
         fsBtn.setAttribute('aria-label', fsBtn.title);
+        fsBtn.setAttribute('aria-pressed', String(Boolean(document.fullscreenElement)));
       };
       fsBtn.addEventListener('click', () => {
         if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-        else vp.requestFullscreen({ navigationUI: 'hide' }).catch(() => {});
+        else fullscreenRoot.requestFullscreen({ navigationUI: 'hide' }).catch(() => {});
       });
+      fsBtn.hidden = typeof fullscreenRoot.requestFullscreen !== 'function';
       document.addEventListener('fullscreenchange', updateFsIcon);
+      updateFsIcon();
     }
     // Expandable HUD speed card
     const hudCard = document.getElementById('hud-speed-card');

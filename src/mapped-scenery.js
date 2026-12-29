@@ -59,6 +59,17 @@ export function sceneryTrees(network, limit = 600) {
   return trees;
 }
 
+function treeStyle(tree) {
+  const [x, y] = tree.point;
+  let hash = (Math.imul(Math.round(x * 7), 73856093) ^ Math.imul(Math.round(y * 7), 19349663)) >>> 0;
+  hash ^= hash >>> 13; hash = Math.imul(hash, 1274126177) >>> 0; hash ^= hash >>> 16;
+  const hue = .235 + (hash & 0xff) / 255 * .09;
+  const saturation = .31 + ((hash >>> 8) & 0x3f) / 255;
+  const lightness = .20 + ((hash >>> 14) & 0x3f) / 255;
+  const scale = .84 + ((hash >>> 20) & 0xff) / 255 * .32;
+  return { hue, saturation, lightness, scale };
+}
+
 /** Actual mapped surface outlines, approximate tree shapes. Does not alter collision. */
 export function buildMappedScenery(network) {
   const group = new THREE.Group();
@@ -83,34 +94,114 @@ export function buildMappedScenery(network) {
       roughness: kind === 'water' ? 0.3 : 1, metalness: kind === 'water' ? 0.15 : 0 }));
     mesh.name = `mapped-${kind}`;
     mesh.receiveShadow = true;
+    mesh.geometry.computeBoundingBox();
     group.add(mesh);
   }
+
   const trees = sceneryTrees(network);
   group.userData.mappedTreeCount = trees.filter(tree => tree.source === 'mapped').length;
   group.userData.generatedParkTreeCount = trees.length - group.userData.mappedTreeCount;
+
+  // Street lamps and urban furniture with night emission properties
+  const lampPostMat = new THREE.MeshStandardMaterial({ color: 0x22262b, roughness: 0.4, metalness: 0.8 });
+  const lampBulbMat = new THREE.MeshStandardMaterial({ color: 0xffffee, roughness: 0.2 });
+  lampBulbMat.userData.nightEmissive = true;
+  lampBulbMat.userData.nightEmissiveIntensity = 2.0;
+  lampBulbMat.emissive.set(0xffffee);
+  lampBulbMat.emissiveIntensity = 0;
+
+  const lampGeom = new THREE.CylinderGeometry(0.06, 0.09, 3.8, 12);
+  const headGeom = new THREE.SphereGeometry(0.22, 12, 12);
+
+  const lampPostGeometries = [];
+  const lampBulbGeometries = [];
+
+  let placedLamps = 0;
+  for (const road of (network.roads ?? [])) {
+    if (!road.points || road.points.length < 2 || placedLamps >= 300) continue;
+    for (let i = 1; i < road.points.length; i++) {
+      const [ax, ay] = road.points[i - 1], [bx, by] = road.points[i];
+      const segLen = Math.hypot(bx - ax, by - ay);
+      if (segLen < 15) continue;
+      const dx = (bx - ax) / segLen, dy = (by - ay) / segLen;
+      const perpX = -dy, perpY = dx;
+      const offsetDist = (road.width ?? 6) / 2 + 1.5;
+
+      for (let d = 10; d < segLen; d += 25) {
+        if (placedLamps >= 300) break;
+        const x = ax + dx * d, y = ay + dy * d;
+        const side = placedLamps % 2 === 0 ? 1 : -1;
+        const lx = x + perpX * offsetDist * side, lz = y + perpY * offsetDist * side;
+
+        const post = new THREE.Mesh(lampGeom, lampPostMat);
+        post.position.set(lx, 1.9, -lz);
+        post.updateMatrix();
+        const postGeom = lampGeom.clone();
+        postGeom.applyMatrix4(post.matrix);
+        lampPostGeometries.push(postGeom);
+
+        const bulb = new THREE.Mesh(headGeom, lampBulbMat);
+        bulb.position.set(lx, 3.8, -lz);
+        bulb.updateMatrix();
+        const bulbGeom = headGeom.clone();
+        bulbGeom.applyMatrix4(bulb.matrix);
+        lampBulbGeometries.push(bulbGeom);
+
+        placedLamps++;
+      }
+    }
+  }
+
+  if (lampPostGeometries.length > 0) {
+    const mergedPostGeom = mergeGeometries(lampPostGeometries);
+    lampPostGeometries.forEach(g => g.dispose());
+    if (mergedPostGeom) {
+      const mergedPostMesh = new THREE.Mesh(mergedPostGeom, lampPostMat);
+      mergedPostMesh.name = 'mapped-furniture-lamps';
+      mergedPostMesh.receiveShadow = true;
+      mergedPostMesh.castShadow = true;
+      mergedPostMesh.geometry.computeBoundingBox();
+      group.add(mergedPostMesh);
+    }
+  }
+
+  if (lampBulbGeometries.length > 0) {
+    const mergedBulbGeom = mergeGeometries(lampBulbGeometries);
+    lampBulbGeometries.forEach(g => g.dispose());
+    if (mergedBulbGeom) {
+      const mergedBulbMesh = new THREE.Mesh(mergedBulbGeom, lampBulbMat);
+      mergedBulbMesh.name = 'mapped-furniture-lamps';
+      mergedBulbMesh.receiveShadow = true;
+      mergedBulbMesh.geometry.computeBoundingBox();
+      group.add(mergedBulbMesh);
+    }
+  }
+
   if (!trees.length) return group;
   const trunks = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.13, 0.23, 1, 6),
     new THREE.MeshStandardMaterial({ color: 0x65513b, roughness: 1 }), trees.length);
-  const crowns = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(1, 1),
+  const crowns = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(1, 2),
     new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1 }), trees.length);
   trunks.name = 'tree-trunks';
   crowns.name = 'tree-crowns';
   const dummy = new THREE.Object3D();
   trees.forEach((tree, index) => {
     const height = Math.min(16, tree.height), [east, north] = tree.point;
+    const style = treeStyle(tree);
     dummy.position.set(east, height * 0.26, -north);
-    dummy.scale.set(1, height * 0.52, 1);
+    dummy.scale.set(style.scale, height * 0.52, style.scale);
     dummy.updateMatrix();
     trunks.setMatrixAt(index, dummy.matrix);
     dummy.position.y = height * 0.7;
-    dummy.scale.set(height * 0.27, height * 0.3, height * 0.27);
+    dummy.scale.set(height * 0.27 * style.scale, height * 0.3 * style.scale, height * 0.27 * style.scale);
     dummy.updateMatrix();
     crowns.setMatrixAt(index, dummy.matrix);
-    crowns.setColorAt(index, new THREE.Color().setHSL(0.27 + (index % 5) * 0.012, 0.28, 0.25 + (index % 4) * 0.018));
+    crowns.setColorAt(index, new THREE.Color().setHSL(style.hue, style.saturation, style.lightness));
   });
   for (const mesh of [trunks, crowns]) {
     mesh.instanceMatrix.needsUpdate = true;
     if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    mesh.computeBoundingBox();
     mesh.computeBoundingSphere();
     mesh.castShadow = true;
     mesh.receiveShadow = true;

@@ -29,7 +29,10 @@ document.addEventListener('DOMContentLoaded', () => {
   const peerId = 'driver-' + Math.random().toString(36).substring(2, 8);
   const physics = new CarPhysics(peerId);
   const audio = new CarAudio();
-  physics.onPeerImpact = ({ relativeSpeed = 0 } = {}) => audio.triggerImpact(Math.min(100, Math.max(8, relativeSpeed * 3.6)));
+  physics.onPeerImpact = ({ relativeSpeed = 0 } = {}) => {
+    const intensity=Math.min(100,Math.max(8,relativeSpeed*3.6));
+    audio.triggerImpact(intensity);visualizer.triggerImpact(intensity);
+  };
   const canvasContainer = document.getElementById('render-canvas-container');
   const visualizer = new CarVisualizer3D(canvasContainer);
   audio.setRemoteVoiceCap?.(visualizer.remoteVoiceCap);
@@ -1177,6 +1180,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if(runnerActive||visualizer.previewActive||!physics.roadNetwork?.center)return {allowed:false,distance:Infinity};
     return nearbyCasino(visualizer.casinoLocations,projectCoordinate(physics.lat,physics.lng,physics.roadNetwork.center),physics.roadHeight);
   };
+  physics.onTrafficImpact=event=>{if(multiplayer.npcAuthority)trafficManager.applyPlayerImpact?.(event);};
   const casinoUI=mountKatlayanzi({ room: casinoRoom,canEnter:()=>casinoAccess().allowed });
   let casinoAccessTimer=0;
   window.addEventListener('katlayanzichange', ({detail}) => {
@@ -1255,7 +1259,8 @@ document.addEventListener('DOMContentLoaded', () => {
     crowdScanTimer-=dt;
     if(crowdScanTimer<=0){crowdScanTimer=1;audio.setCrowdProximity(stadiumDistance());}
     npcSync.syncRole(physics);
-    audio.updateRemotePeers?.([...visualizer.peerCars].map(([peerId, peer]) => ({ ...peer.state, peerId })), { lat: physics.lat, lng: physics.lng });
+    const peerCars=[...visualizer.peerCars].filter(([,peer])=>peer.group.visible).map(([peerId,peer])=>({...peer.state,peerId}));
+    audio.updateRemotePeers?.(peerCars, { lat: physics.lat, lng: physics.lng });
 
     syncTimer += dt;
     if (syncTimer > 0.1) {
@@ -1285,7 +1290,14 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
 
-    physics.setPeerCars?.([...visualizer.peerCars].map(([peerId, peer]) => ({ ...peer.state, peerId })));
+    physics.setPeerCars?.(peerCars);
+    // Follower traffic meshes have their own interpolated geographic poses.
+    // Resolve against those same poses so the visible bodies remain solid.
+    const trafficBodies=npcSync.isFollower?[...npcSync.traffic].slice(0,48).filter(([,model])=>model.display.opacity>.1).map(([id,model])=>({
+      id,lat:model.display.lat,lng:model.display.lng,heading:model.display.heading,
+      roadHeight:model.display.height,speed:model.display.speed,length:model.length,width:model.width,mass:model.mass
+    })):trafficManager.collisionCars?.()??[];
+    physics.setTrafficCars?.(trafficBodies);
     if (!visualizer.previewActive && !multiplayerPanelOpen && !mobileMenuOpen) updateWithGamepad(physics,gamepadState,()=>physics.update(dt));
     if (physics.impactEvent && physics.impactEvent.timestamp) {
       audio.triggerImpact(physics.impactEvent.speed);
@@ -1382,9 +1394,20 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     }
     if(stopToastTimer>0){stopToastTimer-=dt;if(stopToastTimer<=0)stopToast.style.opacity='0';}
-    if (!visualizer.previewActive && multiplayer.npcAuthority) pedestrians.update(physics, dt, physics.speed);
+    if (!visualizer.previewActive && multiplayer.npcAuthority) pedestrians.update(physics,dt,physics.speed,peerCars);
+    if(pedestrians.impactEvent){
+      const event=pedestrians.impactEvent;pedestrians.impactEvent=null;
+      if(!event.peerId||event.peerId===multiplayer.id){
+        const intensity=Math.min(45,Math.max(5,event.speed*.4));
+        audio.triggerImpact(intensity);visualizer.triggerImpact(intensity);
+        physics.speed*=.96;
+      }
+    }
     trafficManager.root.visible = !visualizer.previewActive && !npcSync.isFollower;
-    if (!visualizer.previewActive && multiplayer.npcAuthority) trafficManager.update(dt, physics);
+    if (!visualizer.previewActive && multiplayer.npcAuthority){
+      trafficManager.update(dt,physics);
+      trafficManager.resolveRemotePlayerContacts?.(peerCars,dt);
+    }
     trafficHornCooldown=Math.max(0,trafficHornCooldown-dt);
     if(!visualizer.previewActive&&multiplayer.npcAuthority&&trafficHornCooldown<=0&&trafficManager.origin) {
       const playerPoint=trafficManager.playerPoint(physics);

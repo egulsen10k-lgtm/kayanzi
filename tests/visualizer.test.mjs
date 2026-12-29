@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import { CarVisualizer3D, MudSystem, SkidMarkSystem, SpeedometerOverlay, getQualityCaps, peerExtrapolationMeters, peerFadeForAge, renderDimensions, roadNetworkHasEdges, selectQualityTier } from '../src/visualizer.js';
+import { RenderPipeline, createSkyDome, followShadowLight, renderPipelineConfig, shadowCameraBounds, skyPalette, DEFAULT_SUN_DIRECTION } from '../src/render-pipeline.js';
 
 test('render dimensions stay finite when a hidden container reports zero size',()=>{
   assert.deepEqual(renderDimensions({clientWidth:0,clientHeight:0}),{width:1,height:1});
@@ -253,4 +254,151 @@ test('ordinary steering preserves the level horizon calculated by lookAt',()=>{
     view.applyCameraRoll({handbrake:false,speed:50,isDrifting:false},1/60);
     assert.ok(view.camera.quaternion.angleTo(orientation)<1e-7);
   }
+});
+
+test('render pipeline enables composer only on desktop high tier with bounded bloom',()=>{
+  const high=renderPipelineConfig('high');
+  assert.equal(high.enabled,true);
+  assert.ok(high.bloom.strength>=.25&&high.bloom.strength<=.45);
+  assert.equal(high.bloom.radius,.4);
+  assert.equal(high.bloom.threshold,.85);
+  assert.equal(high.shadow.extent,60);
+  assert.equal(high.shadow.far,200);
+  for(const tier of ['balanced','eco']) {
+    const cfg=renderPipelineConfig(tier);
+    assert.equal(cfg.enabled,false);
+    assert.equal(cfg.bloom,null);
+    assert.ok(cfg.shadow.extent>0&&cfg.shadow.far>cfg.shadow.extent);
+  }
+  assert.equal(renderPipelineConfig('high',{mobile:true}).enabled,false);
+  assert.equal(renderPipelineConfig('high',{reducedMotion:true}).enabled,false);
+  assert.equal(renderPipelineConfig('unknown').tier,'balanced');
+});
+
+test('shadow camera bounds stay symmetric and bounded for the followed focus',()=>{
+  assert.deepEqual(shadowCameraBounds(60,200),{left:-60,right:60,top:60,bottom:-60,near:1,far:200});
+  const clamped=shadowCameraBounds(9999,-5);
+  assert.equal(clamped.right,250);
+  assert.ok(clamped.far>=clamped.right+10);
+  const light=new THREE.DirectionalLight();
+  light.shadow.camera.left=-60;light.shadow.camera.right=60;
+  const focus={x:12,y:3,z:-7};
+  assert.equal(followShadowLight(light,focus,DEFAULT_SUN_DIRECTION,160),true);
+  assert.ok(light.target.position.distanceTo(new THREE.Vector3(12,3,-7))<1e-9);
+  const dir=light.position.clone().sub(light.target.position);
+  assert.ok(Math.abs(dir.length()-160)<1e-6);
+  assert.ok(dir.y>0&&dir.x<0);
+  assert.equal(followShadowLight(null,focus),false);
+  const finite=followShadowLight(light,{x:NaN,y:Infinity,z:undefined},[0,0,0]);
+  assert.equal(finite,true);
+  assert.ok([light.position.x,light.position.y,light.position.z].every(Number.isFinite));
+});
+
+test('sky dome palette responds to day, night and weather states',()=>{
+  const day=skyPalette(false,'clear'),night=skyPalette(true,'clear'),rain=skyPalette(false,'rain'),fog=skyPalette(true,'fog');
+  assert.ok(day.top>day.horizon||day.top!==night.top);
+  assert.notEqual(day.top,night.top);
+  assert.notEqual(rain.top,day.top);
+  assert.notEqual(fog.top,night.top);
+  for(const palette of [day,night,rain,fog]) assert.ok(Number.isInteger(palette.top)&&Number.isInteger(palette.horizon));
+  const dome=createSkyDome();
+  assert.equal(dome.name,'sky-dome');
+  dome.userData.setPalette(night);
+  assert.equal(dome.material.uniforms.topColor.value.getHex(),night.top);
+  assert.equal(dome.material.uniforms.horizonColor.value.getHex(),night.horizon);
+  dome.userData.dispose();
+  assert.equal(dome.material.uniforms.topColor.value.getHex(),night.top);
+});
+
+test('RenderPipeline builds a composer only on high tier and degrades directly otherwise',()=>{
+  const calls=[];
+  const renderer={toneMappingExposure:1,render(){calls.push('direct');}};
+  const factory=({config})=>{
+    calls.push('factory:'+config.tier);
+    const pass={disposed:false,dispose(){this.disposed=true;calls.push('pass-dispose');}};
+    const composer={sizes:[],pixelRatios:[],disposed:false,setPixelRatio(v){this.pixelRatios.push(v);},setSize(w,h){this.sizes.push([w,h]);},render(){calls.push('composer');},dispose(){this.disposed=true;calls.push('composer-dispose');}};
+    return {composer,passes:[pass]};
+  };
+  const pipeline=new RenderPipeline({renderer,scene:{},camera:{},tier:'balanced',width:320,height:200,pixelRatio:1.5,composerFactory:factory});
+  assert.equal(pipeline.enabled,false);
+  assert.ok(!calls.includes('factory:balanced'));
+  assert.equal(pipeline.render(.016),false);
+  assert.deepEqual(calls,['direct']);
+
+  pipeline.setTier('high');
+  assert.equal(pipeline.enabled,true);
+  assert.ok(calls.includes('factory:high'));
+  assert.equal(renderer.toneMappingExposure,1.08);
+  assert.equal(pipeline.render(.016),true);
+  assert.ok(calls.includes('composer'));
+  pipeline.setSize(640,360,2);
+  assert.deepEqual(pipeline.composer.sizes.at(-1),[640,360]);
+  assert.equal(pipeline.composer.pixelRatios.at(-1),2);
+
+  pipeline.setTier('eco');
+  assert.equal(pipeline.enabled,false);
+  assert.equal(pipeline.composer,null);
+  assert.equal(calls.filter(c=>c==='pass-dispose').length,1);
+  assert.equal(calls.filter(c=>c==='composer-dispose').length,1);
+  pipeline.dispose();
+  assert.equal(pipeline.render(.016),false);
+});
+
+test('RenderPipeline falls back to direct rendering when the composer factory fails',()=>{
+  const rendered=[];
+  const renderer={toneMappingExposure:1,render(){rendered.push('direct');}};
+  const pipeline=new RenderPipeline({renderer,scene:{},camera:{},tier:'high',composerFactory:()=>{throw new Error('no postprocessing');}});
+  assert.equal(pipeline.enabled,false);
+  assert.match(pipeline.fallbackReason,/no postprocessing/);
+  assert.equal(pipeline.render(.01),false);
+  assert.deepEqual(rendered,['direct']);
+  pipeline.dispose();
+});
+
+test('visualizer renderScene follows car with sun shadow and uses the pipeline when available',()=>{
+  const view=Object.create(CarVisualizer3D.prototype);
+  view.carGroup={position:new THREE.Vector3(5,1,-3)};
+  view.camera=new THREE.PerspectiveCamera();
+  view.sunLight=new THREE.DirectionalLight();
+  view.sunDirection=[-0.4,0.8,0.4];
+  view.skyDome=createSkyDome();
+  let composed=0,direct=0;
+  view.renderPipeline={render(){composed++;}};
+  view.renderer={render(){direct++;}};
+  view.renderScene(.016);
+  assert.equal(composed,1);
+  assert.equal(direct,0);
+  assert.ok(view.sunLight.target.position.distanceTo(view.carGroup.position)<1e-9);
+  assert.ok(view.skyDome.position.distanceTo(view.camera.position)<1e-9);
+  view.renderPipeline=null;
+  view.renderScene(.016);
+  assert.equal(direct,1);
+  view.skyDome.userData.dispose();
+});
+
+test('setQualityTier forwards tier to the render pipeline and shadow camera without breaking stub renderers',()=>{
+  let tierArgs=null,resizeArgs=null;
+  const vis={
+    renderer:{setPixelRatio(v){this.pixelRatio=v;},setSize(w,h){this.size=[w,h];},shadowMap:{enabled:true}},
+    mobile:false,reducedMotion:false,trafficDensity:1,
+    renderPipeline:{setTier(tier,opts){tierArgs={tier,opts};},setSize(w,h,pr){resizeArgs=[w,h,pr];}},
+    sunLight:{shadow:{mapSize:new THREE.Vector2(2048,2048),camera:{updateProjectionMatrix(){this.updated=true;}},bias:0,normalBias:0}},
+    camera:new THREE.PerspectiveCamera(),
+    container:{clientWidth:800,clientHeight:400},
+    _weatherType:'clear'
+  };
+  vis.renderer.getPixelRatio=()=>1;
+  const selected=CarVisualizer3D.prototype.setQualityTier.call(vis,'high',{mobile:false});
+  assert.equal(selected,'high');
+  assert.equal(tierArgs.tier,'high');
+  assert.equal(vis.sunLight.shadow.mapSize.x,2048);
+  assert.equal(vis.sunLight.shadow.camera.right,60);
+  assert.equal(vis.sunLight.shadow.camera.far,200);
+  assert.equal(vis.sunLight.shadow.camera.updated,true);
+  CarVisualizer3D.prototype.setQualityTier.call(vis,'eco',{mobile:false});
+  assert.equal(tierArgs.tier,'eco');
+  assert.equal(vis.sunLight.shadow.camera.right,20);
+  assert.equal(vis.sunLight.shadow.mapSize.x,512);
+  CarVisualizer3D.prototype.onWindowResize.call(vis);
+  assert.deepEqual(resizeArgs,[800,400,1]);
 });

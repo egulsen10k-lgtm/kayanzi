@@ -26,7 +26,7 @@ test('walking is bounded, speed-normalized, table-blocked and rejects malformed 
   const straight=moveCasinoWalker({x:0,z:10},{x:1,z:0},.1),diagonal=moveCasinoWalker({x:0,z:10},{x:1,z:1},.1);
   assert.ok(Math.abs(Math.hypot(straight.x,straight.z-10)-Math.hypot(diagonal.x,diagonal.z-10))<1e-9);
   const bounded=moveCasinoWalker({x:13,z:12},{x:1,z:1},1);assert.equal(bounded.x,13);assert.equal(bounded.z,12);
-  const blocked=moveCasinoWalker({x:0,z:8.7},{x:0,z:-1},.1);assert.ok(Math.hypot(blocked.x,blocked.z-6)>=2.65-1e-9);
+  const blocked=moveCasinoWalker({x:0,z:8.7},{x:0,z:-1},.1);assert.ok(Math.hypot(blocked.x,blocked.z-6)>=2.3-1e-9);
   assert.ok(Object.values(moveCasinoWalker(null,{x:NaN,z:Infinity},NaN)).every(Number.isFinite));
 });
 
@@ -67,6 +67,19 @@ test('front edge columns stay out of the third-person entrance camera path',()=>
   const hall=buildCasinoHall();let centralFront=0;
   hall.traverse(object=>{if(object.name==='hall-column'&&object.position.z>10&&Math.abs(object.position.x)<13)centralFront++;});
   assert.equal(centralFront,0);
+});
+
+test('casino hall contains visible guardrails and table rail rings matching clearance and clamp lines',()=>{
+  const hall=buildCasinoHall();
+  let posts=0,ropes=0,tableRails=0;
+  hall.traverse(o=>{
+    if(o.name==='hall-guardrail-post')posts++;
+    if(o.name==='hall-guardrail-rope')ropes++;
+    if(o.name==='hall-table-rail')tableRails++;
+  });
+  assert.ok(posts>0);
+  assert.ok(ropes>0);
+  assert.equal(tableRails, hall.userData.tables.length);
 });
 
 test('remote hall robots interpolate snapshots and heading along the shortest arc',async()=>{

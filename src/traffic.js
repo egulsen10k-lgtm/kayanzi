@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { projectCoordinate } from './road-network.js';
-import { footprintOnRoad } from './road-safety.js';
-import { resolveTrafficContact, integrateTrafficImpact } from './traffic-collision.js';
+import { footprintOnRoad,localToCoordinate } from './road-safety.js';
+import { vehicleContact, integrateTrafficImpact } from './traffic-collision.js';
 import { buildTrafficGraph, lanePose, nextTrafficEdge, makeTrafficTurn } from './traffic-routes.js';
 import { createTrafficVehicle, disposeTrafficObject, TRAFFIC_TYPES, EMERGENCY_TRAFFIC_TYPES } from './traffic-vehicle.js';
 import { TrafficControls } from './traffic-controls.js';
@@ -15,7 +15,7 @@ export class TrafficManager {
     this.camera=camera;this.random=random;this.cars=[];this.maxCars=8;this.network=null;this.origin=null;
     this.roads=new Map();this.buildings=new Map();this.time=0;this.nextId=0;this.spawnClock=0;
     this.controls=new TrafficControls(this.root);this.frustum=new THREE.Frustum();
-    this.signs=new RoadSigns(this.root);this.roadInfo=null;this.infoClock=0;
+    this.signs=new RoadSigns(this.root);this.roadInfo=null;this.infoClock=0;this.remoteContactPoses=new Map();this.remoteContactCooldowns=new Map();
   }
   setDensity(value) {this.maxCars=Math.round(clamp(Number(value)||0,0,2)*8);}
   reset(network,player) {
@@ -106,14 +106,24 @@ export class TrafficManager {
     let target=Math.min(car.cruise,car.edge.limit*.92)/3.6;
     if(car.emergency)target=Math.min(car.cruise/3.6,target+4);
     if(car.turn&&car.edge.tangent[0]*car.turn.next.tangent[0]+car.edge.tangent[1]*car.turn.next.tangent[1]<.95)target=Math.min(target,5);
-    const forward=[Math.sin(car.heading),Math.cos(car.heading)];
+    const forward=[Math.sin(car.heading),Math.cos(car.heading)],carSpeed=car.speed/3.6;
     for(const other of [player,...this.cars]) {
       if(other===car||Math.abs(other.roadHeight-car.roadHeight)>.7)continue;
       const dx=other.x-car.x,dy=other.y-car.y,along=dx*forward[0]+dy*forward[1],side=Math.abs(dx*forward[1]-dy*forward[0]);
-      if(car.emergency&&other===player&&along>0&&along<24)target=Math.min(target,Math.sqrt(Math.max(0,2*4*(along-8))));
+      if(car.emergency&&other===player&&along>0&&along<24) {
+        target=Math.min(target,Math.sqrt(Math.max(0,2*4*(along-8))));
+      }
       if(along<=0||side>(car.width+(other.width??1.86))/2+.25)continue;
-      const gap=along-(car.length+(other.length??4.5))/2-2.5;
-      target=Math.min(target,Math.sqrt(Math.max(0,2*3.5*gap)));
+      const otherSpeed=Math.abs(other.speed??0)/3.6;
+      const baseGap=other===player?1.5:2.5,headway=other===player?0.8:1.2;
+      const targetGap=baseGap+headway*Math.max(0,carSpeed);
+      const gap=along-(car.length+(other.length??4.5))/2-targetGap;
+      if(other===player&&car.emergency&&gap<4) {
+        car.honkEvent=true;
+      }
+      const closing=Math.max(0,carSpeed-otherSpeed);
+      const decel=closing>0?Math.max(2.5,closing*closing/Math.max(.1,gap*2)):3.5;
+      target=Math.min(target,otherSpeed+Math.sqrt(Math.max(0,2*decel*Math.max(0,gap))));
     }
     if(!car.turn) {
       const next=this.nextEdge(car,player),remaining=car.edge.length-car.s;
@@ -234,27 +244,59 @@ export class TrafficManager {
       const pose=car.turn?car.turn.pose(car.s):lanePose(car.edge,car.s);
       const normal=[Math.cos(pose.heading),-Math.sin(pose.heading)],forward=[Math.sin(pose.heading),Math.cos(pose.heading)];
       pose.x+=normal[0]*car.laneOffset;pose.y+=normal[1]*car.laneOffset;
-      const side=clamp(car.offsetX*normal[0]+car.offsetY*normal[1],-.35,.35),along=clamp(car.offsetX*forward[0]+car.offsetY*forward[1],-.5,.5);
+      const side=clamp(car.offsetX*normal[0]+car.offsetY*normal[1],-.9,.9),along=clamp(car.offsetX*forward[0]+car.offsetY*forward[1],-1.5,1.5);
       car.offsetX=side*normal[0]+along*forward[0];car.offsetY=side*normal[1]+along*forward[1];
       pose.x+=car.offsetX;pose.y+=car.offsetY;pose.heading+=clamp(car.yawOffset,-.12,.12);
       if(this.safe(car,pose))for(const field of poseFields)car[field]=pose[field];
       else {Object.assign(car,previous);car.speed=0;car.vx=0;car.vy=0;}
-      if(dt>0&&distance(car,p)<(car.length+4.5)/2+1) {
-        const before={x:car.x,y:car.y,speed:car.speed,offsetX:car.offsetX,offsetY:car.offsetY,impactTime:car.impactTime,vx:car.vx,vy:car.vy,angularVelocity:car.angularVelocity};
-        const body={...p};
-        if(resolveTrafficContact(body,car)) {
-          const lateral=car.offsetX*normal[0]+car.offsetY*normal[1];
-          if(Math.abs(lateral)<=.35&&this.safe(car,car))player.speed=body.speed;
-          else Object.assign(car,before);
-        }
-      }
       this.renderCar(car,dt);
     }
     this.cars=this.cars.filter(car=>{if(car.retiring&&car.opacity<=0){disposeTrafficObject(car.group);return false;}return true;});
   }
+  collisionCars() {
+    if(!this.origin)return [];
+    return this.cars.filter(car=>!car.retiring&&car.opacity>.05&&[car.x,car.y,car.heading,car.speed,car.roadHeight].every(Number.isFinite)).slice(0,16).map(car=>({id:`t${car.id}`,...localToCoordinate([car.x,car.y],this.origin),heading:car.heading,speed:car.speed,roadHeight:car.roadHeight,length:car.length,width:car.width,mass:car.mass}));
+  }
+  applyPlayerImpact(event) {
+    if(!event||typeof event.id!=='string'||!Array.isArray(event.normal)||event.normal.length!==2||!event.normal.every(Number.isFinite)||!Number.isFinite(event.impulse)||event.impulse<=0)return false;
+    const car=this.cars.find(car=>`t${car.id}`===event.id);if(!car)return false;
+    const length=Math.hypot(...event.normal);if(length<.5||length>1.5)return false;
+    const force=Math.min(event.impulse,15000)/(car.mass||1550),nx=event.normal[0]/length,ny=event.normal[1]/length;
+    car.vx=(car.vx||0)+nx*force;car.vy=(car.vy||0)+ny*force;
+    const scale=Math.min(1,3.5/Math.max(.001,Math.hypot(car.vx,car.vy)));car.vx*=scale;car.vy*=scale;
+    car.speed*=.35;car.impactTime=0;car.braking=true;
+    return true;
+  }
+  resolveRemotePlayerContacts(peers,dt=1/60) {
+    if(!this.origin||!Array.isArray(peers))return;
+    dt=Math.max(0,Math.min(.1,Number.isFinite(dt)?dt:0));
+    for(const [key,time]of this.remoteContactCooldowns){if(time<=dt)this.remoteContactCooldowns.delete(key);else this.remoteContactCooldowns.set(key,time-dt);}
+    const active=new Set();
+    for(const peer of peers.slice(0,8)){
+      if(typeof peer?.peerId!=='string'||!peer.peerId||![peer.lat,peer.lng,peer.heading,peer.speed].every(Number.isFinite)||Math.abs(peer.lat)>90||Math.abs(peer.lng)>180)continue;
+      const id=peer.peerId.slice(0,64),[x,y]=projectCoordinate(peer.lat,peer.lng,this.origin);
+      const pose={x,y,heading:peer.heading,speed:Math.max(-400,Math.min(400,peer.speed)),roadHeight:Number.isFinite(peer.roadHeight)?peer.roadHeight:.08};
+      const old=this.remoteContactPoses.get(id),previous=old&&distance(old,pose)<40?old:pose;
+      active.add(id);this.remoteContactPoses.set(id,pose);
+      const travel=distance(previous,pose),steps=Math.max(1,Math.min(50,Math.ceil(travel/.8)));
+      for(const car of this.cars){
+        if(car.retiring||car.opacity<.05||Math.abs(car.roadHeight-pose.roadHeight)>1.5||distance(car,pose)>travel+car.length/2+4)continue;
+        const key=`${id}:${car.id}`;if(this.remoteContactCooldowns.has(key))continue;
+        for(let step=0;step<=steps;step++){
+          const t=step/steps,body={...pose,x:previous.x+(x-previous.x)*t,y:previous.y+(y-previous.y)*t};
+          const contact=vehicleContact(body,{...car,roadHeight:body.roadHeight});if(!contact)continue;
+          const [nx,ny]=contact.normal;
+          const relative=(Math.sin(body.heading)*body.speed/3.6-Math.sin(car.heading)*car.speed/3.6)*nx+(Math.cos(body.heading)*body.speed/3.6-Math.cos(car.heading)*car.speed/3.6)*ny;
+          if(relative>.25){this.applyPlayerImpact({id:`t${car.id}`,normal:[nx,ny],impulse:1.08*relative/(1/1750+1/(car.mass||1550))});this.remoteContactCooldowns.set(key,.4);}
+          break;
+        }
+      }
+    }
+    for(const id of this.remoteContactPoses.keys())if(!active.has(id))this.remoteContactPoses.delete(id);
+  }
   get status(){return this.controls.messageUntil>this.time?this.controls.message:'';}
   clear() {
     for(const car of this.cars)disposeTrafficObject(car.group);this.cars=[];this.controls.clear();this.signs.clear();this.roadInfo=null;
-    this.network=null;this.origin=null;this.graph=null;this.world=null;this.roads.clear();this.buildings.clear();this.root.position.set(0,0,0);
+    this.network=null;this.origin=null;this.graph=null;this.world=null;this.roads.clear();this.buildings.clear();this.remoteContactPoses.clear();this.remoteContactCooldowns.clear();this.root.position.set(0,0,0);
   }
 }

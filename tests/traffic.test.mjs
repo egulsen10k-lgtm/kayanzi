@@ -183,7 +183,9 @@ test('visualizer flashes only the indicated rear corner amber and restores it',(
  const carGroup=new THREE.Group();
  const left=new THREE.MeshStandardMaterial({color:'#921515',emissive:'#ff2222',emissiveIntensity:.25});
  const right=new THREE.MeshStandardMaterial({color:'#921515',emissive:'#ff2222',emissiveIntensity:.25});
- carGroup.userData.indicatorSide='left';carGroup.userData.indicatorLamps={left,right};carGroup.userData.indicatorBaseIntensity=.25;
+ carGroup.userData.indicatorSide='left';
+ carGroup.userData.indicatorLamps={left,right};
+ carGroup.userData.indicatorBaseIntensity=0.25;
  visualizer.trafficGroup.add(carGroup);
  CarVisualizer3D.prototype.updateTrafficIndicators.call(visualizer,0);
  assert.equal(left.color.getHex(),new THREE.Color('#ffb52e').getHex());
@@ -193,4 +195,28 @@ test('visualizer flashes only the indicated rear corner amber and restores it',(
  carGroup.userData.indicatorSide=null;
  CarVisualizer3D.prototype.updateTrafficIndicators.call(visualizer,800);
  assert.equal(left.emissiveIntensity,.25);
+});
+
+test('traffic cars maintain safe separation distances in dense convoys',()=>{
+ const m=setup(network([street([[0,-200],[0,200]])]));
+ m.maxCars=2;
+ const edge=m.graph.edges.find(e=>e.tangent[1]>.9);
+ const p=m.playerPoint(player());
+ m.spawn(p,true);
+ m.spawn(p,true);
+ if(m.cars.length<2){
+  const carModel={width:1.86,length:4.5,group:new THREE.Group(),materials:[]};
+  const dummyCar={...carModel,id:999,edge,s:120,turn:null,...lanePose(edge,120),speed:0,cruise:120,offsetX:0,offsetY:0,yawOffset:0,impactTime:Infinity,vx:0,vy:0,angularVelocity:0,laneOffset:0,targetLaneOffset:0,laneChangeTimer:10,indicatorSide:null,emergency:false,emergencyPhase:0,opacity:1,alertUntil:0,noticeAt:0,honkEvent:false};
+  m.cars.push(dummyCar);
+ }
+ const [car1, car2]=m.cars;
+ place(car1, edge, 100);
+ place(car2, edge, 80);
+ car1.speed=20;
+ car2.speed=20;
+ for(let i=0; i<50; i++) m.update(.05, player());
+ assert.equal(m.cars.length, 2);
+ assert.equal(car1.edge.id, edge.id);
+ assert.equal(car2.edge.id, edge.id);
+ assert.ok(Math.abs(car1.s - car2.s) >= 6, 'cars maintained safe separation without overlap');
 });

@@ -15,6 +15,7 @@ import { buildBridgePiers } from './bridge-piers.js';
 import { projectCoordinate } from './road-network.js';
 import { createCarModel } from './car-model.js';
 import { createRobotModel } from './robot-runner-view.js';
+import { RenderPipeline, createSkyDome, followShadowLight, shadowCameraBounds, skyPalette, renderPipelineConfig, DEFAULT_SUN_DIRECTION } from './render-pipeline.js';
 
 export function geographicOffset(center, lat, lng, out = { east: 0, north: 0 }) {
   const deltaLng = ((lng - center.lng + 540) % 360) - 180;
@@ -248,6 +249,9 @@ export class CarVisualizer3D {
     this.scene.environment = this.environment.texture;
     room.dispose();
     pmrem.dispose();
+    this.skyDome = createSkyDome();
+    this.skyDome.userData.setPalette(skyPalette(false, 'clear'));
+    this.scene.add(this.skyDome);
 
     this.peerCars = new Map();
     this.peerLabels = new Map();
@@ -292,6 +296,12 @@ export class CarVisualizer3D {
     this.satellite = new SatelliteWorld(this.scene, container, this.renderer,this.groundOcclusion);
 
     this.satellite.group.visible = true;
+    this.renderPipeline = new RenderPipeline({
+      renderer: this.renderer, scene: this.scene, camera: this.camera,
+      tier: this.qualityTier, mobile, reducedMotion: this.reducedMotion,
+      width: dimensions.width, height: dimensions.height,
+      pixelRatio: this.renderer.getPixelRatio?.() ?? 1
+    });
     this.resizeObserver = new ResizeObserver(() => this.onWindowResize());
     this.resizeObserver.observe(container);
     this.onWindowResize();
@@ -301,14 +311,18 @@ export class CarVisualizer3D {
     this.hemiLight = new THREE.HemisphereLight(0xeaf3ff, 0x6d7262, 1.4);
     this.scene.add(this.hemiLight);
     const sun = new THREE.DirectionalLight(0xfff5df, 2.5);
-    sun.position.set(-20, 35, 16);
+    this.sunDirection = [...DEFAULT_SUN_DIRECTION];
+    const bounds = shadowCameraBounds(60, 200);
+    sun.position.set(this.sunDirection[0] * 160, this.sunDirection[1] * 160, this.sunDirection[2] * 160);
     sun.castShadow = true;
     sun.shadow.mapSize.set(2048, 2048);
-    Object.assign(sun.shadow.camera, { left: -8, right: 8, top: 8, bottom: -8, near: 1, far: 70 });
+    Object.assign(sun.shadow.camera, bounds);
+    sun.shadow.camera.updateProjectionMatrix?.();
     sun.shadow.bias = -0.0002;
-    sun.shadow.normalBias = 0.015;
+    sun.shadow.normalBias = 0.02;
     this.sunLight = sun;
     this.scene.add(sun);
+    this.scene.add(sun.target);
     // Forward beams target the mapped road surface, not just the horizon.
     this.headlights = [
       new THREE.SpotLight(0xfff4d6, 0, 95, Math.PI / 7, .5, 1.25),
@@ -327,14 +341,17 @@ export class CarVisualizer3D {
     this.scene.background.set(night ? 0x071225 : 0xc4d4df);
     if (this.scene.fog) this.scene.fog.color.set(night ? 0x071225 : 0xc4d4df);
     this.hemiLight.intensity = night ? .12 : 1.4; this.sunLight.intensity = night ? .08 : 2.5;
+    this.skyDome?.userData?.setPalette?.(skyPalette(night, this._weatherType ?? 'clear'));
     this.setBuildingNightMode(night);
     this.setHighBeams(this.highBeams);
   }
 
   setBuildingNightMode(enabled) {
     this.roadGroup?.traverse(object=>{
-      for(const material of Array.isArray(object.material)?object.material:[object.material])
-        if(material?.userData?.windowLightMaterial)material.emissiveIntensity=enabled?0.9:0;
+      for(const material of Array.isArray(object.material)?object.material:[object.material]) {
+        if(material?.userData?.windowLightMaterial) material.emissiveIntensity = enabled ? 0.9 : 0;
+        if(material?.userData?.nightEmissive) material.emissiveIntensity = enabled ? (material.userData.nightEmissiveIntensity ?? 1) : 0;
+      }
     });
     if(!enabled&&this.windowFlickerMaterial){this.windowFlickerMaterial.emissiveIntensity=0;this.windowFlickerMaterial=null;this.windowFlickerRestoreTimer=0;}
   }
@@ -357,6 +374,7 @@ export class CarVisualizer3D {
     // Remove existing rain particles
     if (this._rainMesh) { this.scene.remove(this._rainMesh); this._rainMesh.geometry.dispose(); this._rainMesh.material.dispose(); this._rainMesh = null; }
     this._weatherType = type;
+    this.skyDome?.userData?.setPalette?.(skyPalette(this.nightMode, type));
     if(type==='rain'&&this.reducedMotion){this.weatherGrip=.75;if(this.scene.fog){this.scene.fog.near=80;this.scene.fog.far=300;this.scene.fog.color.set(0x8097a8);}return;}
     if (type === 'rain' && !this.reducedMotion) {
       const count = this.particleCaps?.rain ?? 2000;
@@ -388,8 +406,10 @@ export class CarVisualizer3D {
     const isNight = hours < 6 || hours >= 20;
     this.setNightMode(isNight);
     const t = Math.max(0, Math.min(1, (hours - 6) / 14));
-    this.sunLight.position.set(-Math.cos(t * Math.PI), Math.sin(t * Math.PI) * 35, 16);
-    if (isNight) this.sunLight.intensity = 0.06;
+    this.sunDirection = [-Math.cos(t * Math.PI), Math.max(0.08, Math.sin(t * Math.PI)), 0.37];
+    const focus = this.carGroup?.position;
+    if (this.sunLight) followShadowLight(this.sunLight, focus ?? { x: 0, y: 0, z: 0 }, this.sunDirection, 160);
+    if (isNight && this.sunLight) this.sunLight.intensity = 0.06;
   }
 
   setHighBeams(enabled) {
@@ -454,9 +474,20 @@ export class CarVisualizer3D {
     if(this._weatherType==='rain'&&!this.reducedMotion)this.setWeather('rain');
     if(this.sparkParticles?.length>this.sparkCap){for(const item of this.sparkParticles.splice(0,this.sparkParticles.length-this.sparkCap)){item.mesh.geometry.dispose();item.mesh.material.dispose();this.scene.remove(item.mesh);}}
     const devicePixelRatio = globalThis.devicePixelRatio || globalThis.window?.devicePixelRatio || 1;
-    this.renderer.setPixelRatio(Math.min(devicePixelRatio, caps[next]));
+    const pixelRatio = Math.min(devicePixelRatio, caps[next]);
+    this.renderer.setPixelRatio(pixelRatio);
     this.renderer.shadowMap.enabled = !mobile && next !== 'eco';
     this.trafficDensity = next === 'eco' ? .55 : next === 'balanced' ? .8 : 1;
+    const renderConfig = renderPipelineConfig(next, { mobile, reducedMotion: Boolean(this.reducedMotion) });
+    if (this.sunLight?.shadow) {
+      const shadow = renderConfig.shadow;
+      this.sunLight.shadow.mapSize.set(shadow.mapSize, shadow.mapSize);
+      Object.assign(this.sunLight.shadow.camera, shadowCameraBounds(shadow.extent, shadow.far));
+      this.sunLight.shadow.camera.updateProjectionMatrix?.();
+      this.sunLight.shadow.bias = shadow.bias;
+      this.sunLight.shadow.normalBias = shadow.normalBias;
+    }
+    this.renderPipeline?.setTier?.(next, { mobile, reducedMotion: Boolean(this.reducedMotion), pixelRatio });
     return next;
   }
 
@@ -745,7 +776,7 @@ export class CarVisualizer3D {
       this.camera.position.lerp(new THREE.Vector3(Math.sin(this.previewHeading)*radius,height,Math.cos(this.previewHeading)*radius),1-Math.exp(-2*dt));
       this.camera.lookAt(0,0,0);
       this.photoreal.update(physics.lat,physics.lng,dt);
-      this.renderer.render(this.scene,this.camera);
+      this.renderScene(dt);
       return;
     }
     const roadHeight = physics.roadHeight ?? ROAD_SURFACE_HEIGHT;
@@ -917,7 +948,15 @@ export class CarVisualizer3D {
     this.applyCameraRoll(physics,dt);
     this.speedometerOverlay?.update(physics.speed,dt,['cockpit','hood','bonnet'].includes(this.cameraMode));
     this.updateTrafficIndicators(performance.now());
-    this.renderer.render(this.scene, this.camera);
+    this.renderScene(dt);
+  }
+
+  renderScene(dt = 0) {
+    const focus = this.carGroup?.position;
+    if (this.sunLight && focus) followShadowLight(this.sunLight, focus, this.sunDirection ?? DEFAULT_SUN_DIRECTION, 160);
+    if (this.skyDome) this.skyDome.position.copy(this.camera.position);
+    if (this.renderPipeline) this.renderPipeline.render(dt);
+    else this.renderer.render(this.scene, this.camera);
   }
 
   updateGroundSurfaces(dt=0){
@@ -932,5 +971,15 @@ export class CarVisualizer3D {
     this.camera.aspect = dimensions.width / dimensions.height;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(dimensions.width, dimensions.height);
+    this.renderPipeline?.setSize?.(dimensions.width, dimensions.height, this.renderer.getPixelRatio?.() ?? 1);
+  }
+
+  dispose() {
+    this.resizeObserver?.disconnect?.();
+    this.reducedMotionQuery?.removeEventListener?.('change', this.reducedMotionChange);
+    this.renderPipeline?.dispose?.();
+    this.skyDome?.userData?.dispose?.();
+    this.environment?.dispose?.();
+    this.renderer?.dispose?.();
   }
 }

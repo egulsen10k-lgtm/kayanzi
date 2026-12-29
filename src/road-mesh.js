@@ -15,11 +15,36 @@ function asphaltTexture() {
     const value = 170 + (seed >>> 24) % 65;
     pixels.set([value, value, value, 255], i);
   }
-  const texture = new THREE.DataTexture(pixels, size, size);
+  return textureFromPixels(pixels, size, THREE.SRGBColorSpace);
+}
+
+function asphaltRoughnessTexture() {
+  const size = 128, pixels = new Uint8Array(size * size * 4);
+  let seed = 0x49a51;
+  for (let i = 0; i < pixels.length; i += 4) {
+    seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+    const value = 190 + ((seed >>> 24) % 55);
+    pixels[i] = pixels[i + 1] = pixels[i + 2] = value; pixels[i + 3] = 255;
+  }
+  return textureFromPixels(pixels, size, THREE.NoColorSpace);
+}
+
+function textureFromPixels(pixels, size, colorSpace) {
+  let texture;
+  if (typeof document !== 'undefined') {
+    const canvas = document.createElement('canvas'); canvas.width = canvas.height = size;
+    const context = canvas.getContext('2d');
+    if (context) {
+      const image = context.createImageData(size, size); image.data.set(pixels); context.putImageData(image, 0, 0);
+      texture = new THREE.CanvasTexture(canvas);
+    }
+  }
+  texture ??= new THREE.DataTexture(pixels, size, size, THREE.RGBAFormat);
   texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
   texture.magFilter = THREE.LinearFilter;
   texture.minFilter = THREE.LinearMipmapLinearFilter;
   texture.generateMipmaps = true;
+  texture.colorSpace = colorSpace;
   texture.needsUpdate = true;
   return texture;
 }
@@ -111,6 +136,28 @@ function streetOverlap(network) {
 
 const interpolate = (a, b, t) => a.map((value, i) => value + (b[i] - value) * t);
 
+// Shared asphalt texture cache to avoid duplicate allocations.
+let _asphaltTexture = null;
+let _asphaltRoughnessTexture = null;
+function getAsphaltTexture() {
+  if (_asphaltTexture) return _asphaltTexture;
+  _asphaltTexture = asphaltTexture();
+  return _asphaltTexture;
+}
+function getAsphaltRoughnessTexture() {
+  if (_asphaltRoughnessTexture) return _asphaltRoughnessTexture;
+  _asphaltRoughnessTexture = asphaltRoughnessTexture();
+  return _asphaltRoughnessTexture;
+}
+export function roadTextureCacheStats() {
+  return { size: Number(Boolean(_asphaltTexture)) + Number(Boolean(_asphaltRoughnessTexture)),
+    asphalt: _asphaltTexture, roughness: _asphaltRoughnessTexture };
+}
+function resetAsphaltTextureCache() {
+  _asphaltTexture?.dispose(); _asphaltTexture = null;
+  _asphaltRoughnessTexture?.dispose(); _asphaltRoughnessTexture = null;
+}
+
 // Keep runs merged into long quads; sampling only determines their boundaries.
 function exposedRuns(a, b, blocked) {
   const count = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[2] - a[2])));
@@ -141,13 +188,35 @@ export function buildRoadMeshes(network) {
   const group = new THREE.Group();
   group.name = 'road-surfaces';
   group.userData.groundOpenings=[];
-  const asphalt = [], markings = [], shoulders = [], curbs = [], structures = [], retainingWalls = [], rails = [];
+  const asphalt = [], markings = [], edgeMarkings = [], shoulders = [], curbs = [], structures = [], retainingWalls = [], rails = [], streetLamps = [];
   const overlaps = streetOverlap(network);
   const crosswalks=buildCrosswalkMesh(network),crossings=crosswalks?.userData.crossings??[];
   const crossingAt=point=>crossings.some(c=>{
     const dx=point[0]-c.x,dy=-point[2]-c.y;
     return Math.abs(point[1]-c.height)<.1&&Math.abs(dx*c.tangent[0]+dy*c.tangent[1])<=c.depth/2+.2&&Math.abs(dx*c.normal[0]+dy*c.normal[1])<=c.width/2;
   });
+
+  // Street lamp instancing setup
+  let totalLampSegments = 0;
+  for (const road of network?.roads ?? []) {
+    if (!Number.isFinite(road.width) || road.width < 2 || road.width > 40) continue;
+    for (const points of cleanFragments(road.points, road.elevations)) {
+      for (let i = 1; i < points.length; i++) {
+        const ax = points[i - 1][0], az = points[i - 1][1];
+        const bx = points[i][0], bz = points[i][1];
+        const segLen = Math.hypot(bx - ax, bz - az);
+        if (segLen >= 15) {
+          totalLampSegments += Math.floor((segLen - 10) / 25) + 1;
+        }
+      }
+    }
+  }
+
+  let lampPolesMesh = null;
+  let lampHeadsMesh = null;
+  let lampPolesMatrices = [];
+  let lampHeadsMatrices = [];
+
   for (const road of network?.roads ?? []) {
     if (!Number.isFinite(road.width) || road.width < 2 || road.width > 40) continue;
     for (const points of cleanFragments(road.points, road.elevations)) {
@@ -159,6 +228,36 @@ export function buildRoadMeshes(network) {
       // Curbs are appropriate for urban streets, not motorways or dirt tracks.
       const hasCurbs = pavement > 0;
       addRoadsideRails(rails, points, road, overlaps, crossingAt);
+
+      // Generate street lamps along road edges
+      const edge = offsets(points, road.width / 2 + 1.5);
+      let travelledLamp = 0;
+      for (let i = 1; i < points.length; i++) {
+        const ax = points[i - 1][0], az = points[i - 1][1], ay = points[i - 1][2];
+        const bx = points[i][0], bz = points[i][1], by = points[i][2];
+        const segLen = Math.hypot(bx - ax, bz - az);
+        if (segLen < 1e-2) continue;
+        const dx = (bx - ax) / segLen, dz = (bz - az) / segLen;
+        const perpX = -dz, perpZ = dx;
+
+        for (let d = 10; d < segLen; d += 25) {
+          const t = d / segLen;
+          const x = ax + dx * d, z = az + dz * d;
+          const roadY = ay + (by - ay) * t;
+          const side = (Math.floor(travelledLamp + d) % 50 < 25) ? 1 : -1;
+          const lx = x + perpX * side * (road.width / 2 + 1.5);
+          const lz = z + perpZ * side * (road.width / 2 + 1.5);
+
+          const poleMatrix = new THREE.Matrix4();
+          poleMatrix.makeTranslation(lx, roadY + 1.9, lz);
+          lampPolesMatrices.push(poleMatrix);
+
+          const headMatrix = new THREE.Matrix4();
+          headMatrix.makeTranslation(lx, roadY + 3.8, lz);
+          lampHeadsMatrices.push(headMatrix);
+        }
+        travelledLamp += segLen;
+      }
       // Shared mitered cross-sections connect vertices and junctions without
       // filling every OSM shape point with a circular asphalt island.
       // The swept side curbs already cover corners. Cap only true road ends.
@@ -207,6 +306,24 @@ export function buildRoadMeshes(network) {
               quad(markings, p(from, 1), p(to, 1), p(to, -1), p(from, -1));
           }
         }
+        if (road.width >= 7 && road.highway !== 'track' && road.highway !== 'living_street') {
+          // Solid edge guides sharpen multilane streets; stop them cleanly at
+          // junctions and crosswalks instead of painting through intersections.
+          const nx = -(bz - az) / length, nz = (bx - ax) / length;
+          for (const side of [-1, 1]) {
+            const offset = road.width / 2 - .34;
+            const centerAt = t => [ax+(bx-ax)*t/length+nx*offset*side,
+              ROAD_SURFACE_HEIGHT+.006+points[i][2]+(points[j][2]-points[i][2])*t/length,
+              az+(bz-az)*t/length+nz*offset*side];
+            const edgeAt = (t, across) => [ax+(bx-ax)*t/length+nx*(offset+across)*side,
+              ROAD_SURFACE_HEIGHT+.006+points[i][2]+(points[j][2]-points[i][2])*t/length,
+              az+(bz-az)*t/length+nz*(offset+across)*side];
+            for (const [from, to] of exposedRuns(centerAt(0), centerAt(length), point => overlaps(road, point) || crossingAt(point))) {
+              if (to - from < .35) continue;
+              quad(edgeMarkings, edgeAt(from, -.045), edgeAt(to, -.045), edgeAt(to, .045), edgeAt(from, .045));
+            }
+          }
+        }
         if(!road.tunnel&&!road.bridge&&Math.min(points[i][2],points[j][2])<-.1){
           // Open-cut approach walls meet the fixed terrain, hiding adjacent
           // below-ground roads without lifting the satellite texture with the car.
@@ -233,6 +350,7 @@ export function buildRoadMeshes(network) {
   }
   for (const [name, vertices, color] of [
     ['asphalt', asphalt, 0x34383d], ['markings', markings, 0xf0eee4],
+    ['road-edge-markings', edgeMarkings, 0xf0eee4],
     ['structures', structures, 0x8c9296], ['retaining-walls', retainingWalls, 0x8c9296], ['shoulders', shoulders, 0x78786e], ['curbs', curbs, 0xb7b4ab],
     ['roadside-rails', rails, 0x737b80]
   ]) {
@@ -248,7 +366,9 @@ export function buildRoadMeshes(network) {
       const uv = [];
       for (let i = 0; i < vertices.length; i += 3) uv.push(vertices[i] / 3, vertices[i + 2] / 3);
       geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
-      material.map = asphaltTexture();
+      material.map = getAsphaltTexture();
+      material.roughnessMap = getAsphaltRoughnessTexture();
+      material.roughness = .97;
     }
     const mesh = name === 'roadside-rails'
       ? new THREE.LineSegments(geometry, material)
@@ -259,5 +379,37 @@ export function buildRoadMeshes(network) {
     group.add(mesh);
   }
   if(crosswalks)group.add(crosswalks);
+
+  // Add InstancedMesh for street lamp poles and lamp heads
+  if (lampPolesMatrices.length > 0) {
+    const poleGeom = new THREE.CylinderGeometry(0.06, 0.09, 3.8, 12);
+    const poleMat = new THREE.MeshStandardMaterial({ color: 0x22262b, roughness: 0.4, metalness: 0.8 });
+    const polesMesh = new THREE.InstancedMesh(poleGeom, poleMat, lampPolesMatrices.length);
+    polesMesh.name = 'street-lamp-poles';
+    polesMesh.castShadow = true;
+    polesMesh.receiveShadow = true;
+    for (let i = 0; i < lampPolesMatrices.length; i++) {
+      polesMesh.setMatrixAt(i, lampPolesMatrices[i]);
+    }
+    polesMesh.instanceMatrix.needsUpdate = true;
+    group.add(polesMesh);
+
+    const headGeom = new THREE.SphereGeometry(0.22, 12, 12);
+    const headMat = new THREE.MeshStandardMaterial({ color: 0xffffee, roughness: 0.2 });
+    headMat.userData.nightEmissive = true;
+    headMat.userData.nightEmissiveIntensity = 1.5;
+    headMat.emissive.set(0xffffee);
+    headMat.emissiveIntensity = 0;
+
+    const headsMesh = new THREE.InstancedMesh(headGeom, headMat, lampHeadsMatrices.length);
+    headsMesh.name = 'street-lamp-heads';
+    headsMesh.castShadow = true;
+    for (let i = 0; i < lampHeadsMatrices.length; i++) {
+      headsMesh.setMatrixAt(i, lampHeadsMatrices[i]);
+    }
+    headsMesh.instanceMatrix.needsUpdate = true;
+    group.add(headsMesh);
+  }
+
   return group;
 }

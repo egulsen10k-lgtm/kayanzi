@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {WebSocket} from 'ws';
 import {CasinoRoom} from '../src/katlayanzi-room.js';
-import {CASINO_TABLES,sanitizeLobbyPose,constrainLobbyPosition,nearbyLobbyTable,sanitizeLobbySnapshot} from '../src/katlayanzi-lobby.js';
+import {CASINO_TABLES,TABLE_CLEARANCE,sanitizeLobbyPose,constrainLobbyPosition,nearbyLobbyTable,sanitizeLobbySnapshot} from '../src/katlayanzi-lobby.js';
 import {sanitizeCasinoPayload} from '../src/katlayanzi-protocol.js';
 import {MultiplayerSession} from '../src/multiplayer.js';
 import {createLanServer} from '../server/lan-server.mjs';
@@ -11,9 +11,10 @@ function solo(t){let clock=1000;const room=new CasinoRoom({now:()=>clock});t.aft
 function walk(room,advance,x,z){for(let i=0;i<100;i++){const player=room.getLobby().players.find(p=>p.id===room.meId),dx=x-player.x,dz=z-player.z,d=Math.hypot(dx,dz);if(d<.01)return;advance();const result=room.moveLobby({x:player.x+dx/d*Math.min(1,d),z:player.z+dz/d*Math.min(1,d),heading:0});assert.equal(result.ok,true);}}
 const wait=async fn=>{for(let i=0;i<200;i++){if(fn())return;await new Promise(r=>setTimeout(r,10));}throw new Error('Lobby did not synchronize');};
 
-test('lobby geometry bounds malformed poses and blocks walking through tables',()=>{
+test('lobby geometry bounds malformed poses, exports table clearance and blocks walking through tables',()=>{
   assert.equal(sanitizeLobbyPose({x:NaN,z:0,heading:0}),null);
   assert.deepEqual(sanitizeLobbyPose({x:99,z:-99,heading:0}),{x:13,z:-10,heading:0});
+  assert.equal(TABLE_CLEARANCE,2.3);
   const stopped=constrainLobbyPosition({x:0,z:0,heading:0},{x:0,z:10,heading:0});
   assert.ok(stopped.z>=8.3);assert.equal(nearbyLobbyTable({x:0,z:10}).id,'poker');
   assert.equal(CASINO_TABLES.filter(t=>t.playable).length,3);

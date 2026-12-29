@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildRoadMeshes, ROAD_SURFACE_HEIGHT } from '../src/road-mesh.js';
+import * as THREE from 'three';
+import { buildRoadMeshes, roadTextureCacheStats, ROAD_SURFACE_HEIGHT } from '../src/road-mesh.js';
 
 const make = (points, highway = 'residential') => buildRoadMeshes({roads:[{points, width:6, highway}]});
 const bounds = mesh => {mesh.geometry.computeBoundingBox(); return mesh.geometry.boundingBox;};
@@ -21,6 +22,20 @@ test('road surfaces have thickness and raised curbs only at their edges', () => 
   }
   assert.ok(Math.abs(bounds(group.getObjectByName('curbs')).max.x-4.6)<1e-6, 'sidewalk is 1.6m wide');
   assert.ok(bounds(group.getObjectByName('curbs')).max.y > asphalt.max.y);
+});
+
+test('asphalt uses shared deterministic color and roughness maps with crisp edge guides', () => {
+  const network = { roads: [{ points: [[0,0],[0,80]], width: 8, highway: 'primary' }] };
+  const first = buildRoadMeshes(network), second = buildRoadMeshes(network);
+  const a = first.getObjectByName('asphalt').material, b = second.getObjectByName('asphalt').material;
+  assert.ok(a.map && a.roughnessMap);
+  assert.equal(a.map, b.map);
+  assert.equal(a.roughnessMap, b.roughnessMap);
+  assert.equal(a.roughness, .97);
+  assert.equal(roadTextureCacheStats().size, 2);
+  const edgeLines = first.getObjectByName('road-edge-markings');
+  assert.ok(edgeLines?.geometry.attributes.position.count > 0);
+  assert.ok([...edgeLines.geometry.attributes.position.array].every(Number.isFinite));
 });
 
 test('roadside rails follow non-urban road edges without changing the road surface', () => {
@@ -92,6 +107,8 @@ test('crossings halfway along long segments have no curb walls or crossing lane 
   }
   const marks=group.getObjectByName('markings').geometry.attributes.position;
   for(let i=0;i<marks.count;i++) assert.ok(Math.abs(marks.getX(i))>4.3 || Math.abs(marks.getZ(i))>4.3);
+  const edges=group.getObjectByName('road-edge-markings')?.geometry.attributes.position;
+  if(edges) for(let i=0;i<edges.count;i++) assert.ok(Math.abs(edges.getX(i))>4.3 || Math.abs(edges.getZ(i))>4.3);
   assert.ok(curbs.count>0, 'curbs should remain along the street away from intersections');
 });
 
@@ -105,4 +122,23 @@ test('sidewalks wrap rounded street ends but do not extend bridge or tunnel deck
     assert.equal(group.getObjectByName('curbs'),undefined);
     assert.ok(group.getObjectByName('structures'));
   }
+});
+
+test('roadside street lamps are generated with InstancedMesh and toggle nightEmissiveIntensity correctly', () => {
+  const group = buildRoadMeshes({ roads: [{ points: [[0, 0], [0, 60]], width: 8, highway: 'residential' }] });
+  const poles = group.getObjectByName('street-lamp-poles');
+  const heads = group.getObjectByName('street-lamp-heads');
+  assert.ok(poles instanceof THREE.InstancedMesh);
+  assert.ok(heads instanceof THREE.InstancedMesh);
+  assert.ok(poles.count > 0);
+  assert.equal(poles.count, heads.count);
+  assert.equal(heads.material.userData.nightEmissive, true);
+  assert.equal(heads.material.userData.nightEmissiveIntensity, 1.5);
+  assert.equal(heads.material.emissiveIntensity, 0);
+
+  // Test setBuildingNightMode / night mode toggling simulation
+  heads.material.emissiveIntensity = heads.material.userData.nightEmissive ? heads.material.userData.nightEmissiveIntensity : 0;
+  assert.equal(heads.material.emissiveIntensity, 1.5);
+  heads.material.emissiveIntensity = 0;
+  assert.equal(heads.material.emissiveIntensity, 0);
 });

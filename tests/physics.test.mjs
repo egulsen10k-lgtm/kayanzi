@@ -53,7 +53,7 @@ test('drive modes accept Normal and provide distinct acceleration mapping', () =
 test('peer car overlap pushes the local car away, damps speed, and emits one bounded impact', () => {
   const car = unconstrainedCar();
   car.speed = 36;
-  const peerLat = car.lat + (2 / 6371008.8) * (180 / Math.PI);
+  const peerLat = car.lat + (3.5 / 6371008.8) * (180 / Math.PI);
   const impacts = [];
   car.onPeerImpact = event => impacts.push(event);
   car.setPeerCars([{ peerId: 'nearby', lat: peerLat, lng: car.lng, heading: Math.PI, speed: 0 }]);

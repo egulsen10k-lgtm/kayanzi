@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import * as THREE from 'three';
 import { decodeWorld } from '../src/road-network.js';
 import { buildMappedScenery, sceneryTrees } from '../src/mapped-scenery.js';
 import { disposeWorldGroup } from '../src/building-world.js';
@@ -59,14 +60,33 @@ test('decorative park trees are bounded, deterministic and outside road/building
   }
   const group = buildMappedScenery(network);
   assert.equal(group.children.filter(child => child.isInstancedMesh).length, 2);
-  assert.ok(group.children.length <= 5);
+  assert.ok(group.children.length <= 6);
   for (const mesh of group.children.filter(child => !child.isInstancedMesh)) {
     mesh.geometry.computeBoundingBox();
-    assert.ok(mesh.geometry.boundingBox.max.y < 0);
+    assert.ok(mesh.name === 'mapped-furniture-lamps' || mesh.geometry.boundingBox.max.y < 0);
   }
   disposeWorldGroup(group);
 });
 
 test('empty map produces no invented scenery', () => {
   assert.equal(buildMappedScenery({}).children.length, 0);
+});
+
+test('tree crowns use stable location-based color and size variation while staying instanced', () => {
+  const network = { radiusMeters: 100,
+    sceneryAreas: [{ kind: 'park', points: [[-90,-90],[90,-90],[90,90],[-90,90],[-90,-90]] }],
+    roads: [], buildings: [], trees: [
+      { point: [-24,-12], height: 7, source: 'mapped' },
+      { point: [0,0], height: 8, source: 'mapped' },
+      { point: [24,13], height: 9, source: 'mapped' }
+    ] };
+  const first = buildMappedScenery(network), second = buildMappedScenery(network);
+  const crowns = first.getObjectByName('tree-crowns'), again = second.getObjectByName('tree-crowns');
+  assert.ok(crowns instanceof THREE.InstancedMesh);
+  assert.ok(crowns.geometry.attributes.position.count > 30, 'crowns have a rounder silhouette');
+  const color = new THREE.Color(), colorSet = new Set();
+  for (let i = 0; i < crowns.count; i++) { crowns.getColorAt(i, color); colorSet.add(color.getHex()); }
+  assert.ok(colorSet.size >= 3, 'crown colors vary across locations');
+  assert.deepEqual([...crowns.instanceColor.array], [...again.instanceColor.array]);
+  disposeWorldGroup(first); disposeWorldGroup(second);
 });

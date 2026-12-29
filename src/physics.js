@@ -1,9 +1,10 @@
 import { projectCoordinate } from './road-network.js';
 import { FuelEconomy } from './fuel-economy.js';
 // Robust BMW Vehicle & Physics Controller with Edge Case Validation
-import { sweepRoadMotionResult, nearestRoadSpawn, footprintOnRoad } from './road-safety.js';
+import { sweepRoadMotionResult, nearestRoadSpawn, footprintOnRoad, localToCoordinate } from './road-safety.js';
+import { vehicleContact } from './traffic-collision.js';
 
-const PEER_CONTACT_METERS = 3;
+const CONTACT_HEIGHT_CLEARANCE = 1.5;
 function boundedPeerCars(peers, localId) {
   if (!Array.isArray(peers)) return [];
   const result = [];
@@ -16,7 +17,9 @@ function boundedPeerCars(peers, localId) {
     result.push({
       peerId: peer.peerId.slice(0, 64), lat: peer.lat, lng: peer.lng,
       heading: ((peer.heading % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI),
-      speed: Math.max(-400, Math.min(400, peer.speed))
+      speed: Math.max(-400, Math.min(400, peer.speed)),
+      roadHeight:Number.isFinite(peer.roadHeight)?Math.max(-1000,Math.min(10000,peer.roadHeight)):.08,
+      length:4.5,width:1.86,mass:1750
     });
     if (result.length >= 8) break;
   }
@@ -85,6 +88,7 @@ export class CarPhysics {
     this.peerCars = [];
     this.peerImpactCooldowns = new Map();
     this.onPeerImpact = null;
+    this.trafficCars=[];this.trafficImpactCooldowns=new Map();this.onTrafficImpact=null;
   }
 
   setModel(modelName) {
@@ -199,6 +203,8 @@ export class CarPhysics {
     for (let step = 0; step < count; step++) {
       const before={lat:this.lat,lng:this.lng},previousSpeed=this.speed,previousHeight=this.roadHeight;
       const moved=this.integrate(dt/count);
+      this.resolvePeerContacts(dt/count,before);
+      this.resolveTrafficContacts(dt/count,before);
       const distance=Math.hypot(...projectCoordinate(this.lat,this.lng,before))/1000;
       this.energy.update(dt/count,this,distance,{
         acceleration:(Math.abs(this.speed)-Math.abs(previousSpeed))/3.6/(dt/count),
@@ -213,7 +219,6 @@ export class CarPhysics {
       this.blockedSeconds = this.roadBlocked || invalid ? (this.blockedSeconds || 0) + dt : 0;
       if (invalid || this.blockedSeconds > 1.5) this.recoverToRoad();
     }
-    this.resolvePeerContacts(dt);
     const absSpeed = Math.abs(this.speed);
     this.gear = this.speed < -0.1 ? -1 : Math.min(6, 1 + Math.floor(absSpeed / 45));
     this.rpm = this.bmwModel === 'i4 M50 (EV)'
@@ -225,31 +230,59 @@ export class CarPhysics {
     this.peerCars = boundedPeerCars(peers, this.peerId);
   }
 
-  resolvePeerContacts(dt = 1 / 60) {
-    for (const [id, cooldown] of this.peerImpactCooldowns) {
-      const next = Math.max(0, cooldown - dt);
-      if (next === 0) this.peerImpactCooldowns.delete(id);
-      else this.peerImpactCooldowns.set(id, next);
+  setTrafficCars(cars) {
+    this.trafficCars=[];
+    if(!Array.isArray(cars))return;
+    const seen=new Set();
+    for(const car of cars){
+      const id=typeof car?.id==='string'?car.id:typeof car?.id==='number'?String(car.id):null;
+      if(!id||seen.has(id)||![car.lat,car.lng,car.heading,car.speed].every(Number.isFinite)||Math.abs(car.lat)>90||Math.abs(car.lng)>180)continue;
+      const bounded=(value,fallback,min,max)=>Number.isFinite(value)?Math.max(min,Math.min(max,value)):fallback;
+      this.trafficCars.push({id:id.slice(0,64),lat:car.lat,lng:car.lng,heading:car.heading%(2*Math.PI),speed:bounded(car.speed,0,-400,400),roadHeight:bounded(car.roadHeight,.08,-1000,10000),length:bounded(car.length,4.2,3,8),width:bounded(car.width,1.8,1.5,2.6),mass:bounded(car.mass,1550,900,10000)});
+      seen.add(id);if(this.trafficCars.length>=16)break;
     }
-    for (const peer of this.peerCars) {
-      const meanLat = (this.lat + peer.lat) * Math.PI / 360;
-      let east = (this.lng - peer.lng) * Math.PI / 180 * 6371008.8 * Math.cos(meanLat);
-      let north = (this.lat - peer.lat) * Math.PI / 180 * 6371008.8;
-      let distance = Math.hypot(east, north);
-      if (distance >= PEER_CONTACT_METERS) continue;
-      if (distance < 0.001) {
-        east = -Math.sin(this.heading); north = -Math.cos(this.heading); distance = 1;
+  }
+
+  resolvePeerContacts(dt = 1 / 60, previous=null) {
+    this.resolveVehicleContacts(this.peerCars,this.peerImpactCooldowns,dt,previous,false);
+  }
+
+  resolveTrafficContacts(dt = 1 / 60, previous=null) {
+    this.resolveVehicleContacts(this.trafficCars,this.trafficImpactCooldowns,dt,previous,true);
+  }
+
+  resolveVehicleContacts(cars,cooldowns,dt,previous,isTraffic) {
+    dt=Math.max(0,Math.min(.1,Number.isFinite(dt)?dt:0));
+    for(const [id,time]of cooldowns){if(time<=dt)cooldowns.delete(id);else cooldowns.set(id,time-dt);}
+    for(const car of cars){
+      if(Math.abs(this.roadHeight-car.roadHeight)>CONTACT_HEIGHT_CLEARANCE)continue;
+      const delta=projectCoordinate(car.lat,car.lng,this);
+      if(!delta||Math.hypot(...delta)>10)continue;
+      const body={x:0,y:0,heading:this.heading,speed:this.speed,roadHeight:this.roadHeight};
+      const target={...car,x:delta[0],y:delta[1],roadHeight:this.roadHeight};
+      const contact=vehicleContact(body,target);if(!contact)continue;
+      const [nx,ny]=contact.normal,forward=[Math.sin(this.heading),Math.cos(this.heading)];
+      const targetVelocity=[Math.sin(car.heading)*car.speed/3.6,Math.cos(car.heading)*car.speed/3.6];
+      const relative=(forward[0]*this.speed/3.6-targetVelocity[0])*nx+(forward[1]*this.speed/3.6-targetVelocity[1])*ny;
+      const separation=Math.max(2.99, contact.depth + 2.85);
+      const point=localToCoordinate([-nx*separation,-ny*separation],this);
+      let allowed=true;
+      if(this.roadConstrained&&this.roadNetwork){
+        const local=projectCoordinate(point.lat,point.lng,this.roadNetwork.center);
+        allowed=footprintOnRoad(this.roadNetwork,local,this.heading,this.roadHeight);
       }
-      const push = PEER_CONTACT_METERS - distance;
-      east += east / distance * push;
-      north += north / distance * push;
-      this.lng += east / (6371008.8 * Math.max(0.01, Math.cos(this.lat * Math.PI / 180))) * 180 / Math.PI;
-      this.lat += north / 6371008.8 * 180 / Math.PI;
-      const relativeSpeed = Math.abs(this.speed - peer.speed) / 3.6;
-      this.speed *= 0.72;
-      if (!this.peerImpactCooldowns.has(peer.peerId)) {
-        this.peerImpactCooldowns.set(peer.peerId, 0.45);
-        this.onPeerImpact?.({ id: peer.peerId, relativeSpeed });
+      if(allowed){this.lat=point.lat;this.lng=point.lng;}
+      else if(previous){this.lat=previous.lat;this.lng=previous.lng;}
+      const impulse=relative>0?1.08*relative/(1/1750+1/(car.mass??1750)):0;
+      if(impulse)this.speed-=impulse/1750*(nx*forward[0]+ny*forward[1])*3.6;
+      const id=isTraffic?car.id:car.peerId;
+      if(relative>.25&&!cooldowns.has(id)){
+        cooldowns.set(id,.4);
+        const event={id,relativeSpeed:relative,normal:[nx,ny],impulse};
+        if(isTraffic){
+          this.onTrafficImpact?.(event);
+          if(!this.impactCooldown){this.impactEvent={speed:relative*3.6,timestamp:globalThis.performance?.now()??Date.now(),id};this.impactCooldown=.4;}
+        }else this.onPeerImpact?.(event);
       }
     }
   }
@@ -414,11 +447,19 @@ export class CarPhysics {
     const absMs = Math.abs(speedMs);
     // Bicycle model: wheel angle / wheelbase sets turn radius. Tire grip bounds
     // lateral acceleration, preventing unrealistically rapid highway-speed spins.
-    const wheelAngle = this.steering * 0.61 / (1 + (absMs / 18) ** 2);
+    // High-speed steering sensitivity refinement: progressive damping factor at high speeds (> 30 m/s or ~108 km/h)
+    const highSpeedDamping = 1 + Math.max(0, (absMs - 30) / 15);
+    const effectiveSteering = this.steering / highSpeedDamping;
+    const wheelAngle = effectiveSteering * 0.61 / (1 + (absMs / 18) ** 2);
     const requestedYaw = -speedMs * Math.tan(wheelAngle) / 2.85;
-    const grip = ((this.handlingMode === 'Drift' ? 4.2 : 8.8) +
+
+    // Hard braking while turning traction loss adjustment
+    const isHardBrakingTurn = serviceBrake && pressure > 0.4 && absMs > 10 && Math.abs(this.steering) > 0.15;
+    const brakingTractionLoss = isHardBrakingTurn ? (1.4 + (absMs / 25)) : 1.0;
+
+    const grip = (((this.handlingMode === 'Drift' ? 4.2 : 8.8) +
       (this.suspensionMode === 'Sport' ? .8 : 0) +
-      (this.dscMode === 'Traction' ? .5 : this.dscMode === 'Off' ? 1.5 : 0)) * (this.weatherGrip ?? 1);
+      (this.dscMode === 'Traction' ? .5 : this.dscMode === 'Off' ? 1.5 : 0)) * (this.weatherGrip ?? 1)) / brakingTractionLoss;
     const yawLimit = grip / Math.max(absMs, 0.1);
     const normalYaw = Math.max(-yawLimit, Math.min(yawLimit, requestedYaw));
     const steerDirection = Math.sign(this.steering);
@@ -542,6 +583,7 @@ export class CarPhysics {
     this.reverseDelay = 0;
     this.impactCooldown = 0;
     this.impactEvent = null;
+    this.peerImpactCooldowns.clear();this.trafficImpactCooldowns.clear();
     return true;
   }
 

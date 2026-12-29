@@ -15,10 +15,33 @@ function insideBuilding(network, p) {
     return inside;
   });
 }
-function distanceToSegment(point, a, b) {
-  const dx=b[0]-a[0],dy=b[1]-a[1],lengthSquared=dx*dx+dy*dy;
-  const t=lengthSquared ? Math.max(0,Math.min(1,((point[0]-a[0])*dx+(point[1]-a[1])*dy)/lengthSquared)) : 0;
-  return Math.hypot(point[0]-a[0]-dx*t,point[1]-a[1]-dy*t);
+const CAR_HALF_LENGTH=2.4, CAR_HALF_WIDTH=1.02, PERSON_RADIUS=.28;
+const finitePose=pose=>pose&&[pose.x,pose.y,pose.heading,pose.height].every(Number.isFinite);
+// The rounded rectangle follows the actual car footprint. Sampling is bounded
+// at sub-person spacing and also covers steering during a frame.
+export function pedestrianVehicleContact(person,current,previous=current) {
+  if(!person||![person.x,person.y,person.height].every(Number.isFinite)||!finitePose(current))return null;
+  if(!finitePose(previous))previous=current;
+  const dx=current.x-previous.x,dy=current.y-previous.y,distance=Math.hypot(dx,dy);
+  const lengthSquared=dx*dx+dy*dy,t=lengthSquared?Math.max(0,Math.min(1,((person.x-previous.x)*dx+(person.y-previous.y)*dy)/lengthSquared)):0;
+  if(Math.hypot(person.x-previous.x-dx*t,person.y-previous.y-dy*t)>3.05)return null;
+  const turn=Math.atan2(Math.sin(current.heading-previous.heading),Math.cos(current.heading-previous.heading));
+  const steps=Math.min(128,Math.max(1,Math.ceil(distance/.25),Math.ceil(Math.abs(turn)/.08)));
+  for(let i=0;i<=steps;i++){
+    const f=i/steps,height=previous.height+(current.height-previous.height)*f;
+    if(Math.abs(person.height-height)>.8)continue;
+    const x=previous.x+dx*f,y=previous.y+dy*f,heading=previous.heading+turn*f;
+    const fx=Math.sin(heading),fy=Math.cos(heading),rx=fy,ry=-fx;
+    const px=person.x-x,py=person.y-y,along=px*fx+py*fy,across=px*rx+py*ry;
+    const da=Math.max(0,Math.abs(along)-CAR_HALF_LENGTH),dc=Math.max(0,Math.abs(across)-CAR_HALF_WIDTH);
+    if(da*da+dc*dc>PERSON_RADIUS*PERSON_RADIUS)continue;
+    const acrossGap=CAR_HALF_WIDTH+PERSON_RADIUS-Math.abs(across),alongGap=CAR_HALF_LENGTH+PERSON_RADIUS-Math.abs(along);
+    const side=acrossGap<alongGap;
+    const nx=side?rx*(Math.sign(across)||1):fx*(Math.sign(along)||1),ny=side?ry*(Math.sign(across)||1):fy*(Math.sign(along)||1);
+    const push=Math.max(0,side?acrossGap:alongGap)+.025;
+    return {x:person.x+nx*push,y:person.y+ny*push,heading,height,normalX:nx,normalY:ny};
+  }
+  return null;
 }
 function sidewalkSurfaceAt(network, point) {
   let best = null;
@@ -49,7 +72,7 @@ function sidewalkSurfaceAt(network, point) {
   return best;
 }
 export class Pedestrians {
-  constructor() { this.people = []; this.passengers = 0; this.network = null; this.density = 1; this.message = 'Korna çal: yakındaki yayaları çağır'; }
+  constructor() { this.people = []; this.passengers = 0; this.network = null; this.density = 1; this.message = 'Korna çal: yakındaki yayaları çağır'; this.peerCarPoses=new Map();this.impactEvent=null; }
   get populationCap() { return Math.min(24,Math.round(12*this.density)); }
   setDensity(value) {
     const number=Number(value);
@@ -67,7 +90,7 @@ export class Pedestrians {
     this.passengers = 0;
     this.lastCarPoint = null;
     this.trunkOpen = 0;
-    this.lastCar=null;
+    this.lastCar=null;this.peerCarPoses.clear();this.impactEvent=null;
   }
   reset(network, car, density = this.density) {
     const pursuers=this.network ? this.people.filter(person=>['chasing','trunk-approach','trunk-entering','trunk-rider'].includes(person.state)).map(person=>{
@@ -75,7 +98,7 @@ export class Pedestrians {
       const [x,y]=projectCoordinate(coordinate.lat,coordinate.lng,network.center);
       return {...person,x,y};
     }) : [];
-    this.network = network; this.people = []; this.lastCarPoint = null; this.lastCar=car;
+    this.network = network; this.people = []; this.lastCarPoint = null; this.lastCar=car;this.peerCarPoses.clear();
     const numericDensity=Number(density);this.density=Number.isFinite(numericDensity)?Math.max(0,Math.min(2,numericDensity)):1;
     const p = projectCoordinate(car.lat, car.lng, network.center);
     const candidates = [];
@@ -130,10 +153,10 @@ export class Pedestrians {
     this.message=count ? `${count} kişi geliyor! Binmeleri için yavaşla.` : 'Yakında korna duyacak yaya yok.';
     return count;
   }
-  update(car, dt, carSpeed = car.speed) {
-    this.lastCar=car;
+  update(car, dt, carSpeed = car.speed, otherCars = []) {
+    this.lastCar=car;this.impactEvent=null;
     const capacity=seatCapacity(car.bmwModel);
-    if(!car.roadNetwork) {this.people=[];this.network=null;this.passengers=0;this.lastCarPoint=null;return;}
+    if(!car.roadNetwork) {this.people=[];this.network=null;this.passengers=0;this.lastCarPoint=null;this.peerCarPoses.clear();return;}
     const boarded=this.people.filter(person=>person.state==='boarded');
     if(boarded.length) {
       this.passengers=Math.min(boarded.length,capacity-1);
@@ -154,36 +177,55 @@ export class Pedestrians {
       }
       this.people=[...attached.map(n=>n.person),...this.people].slice(0,24);
     }
-    const previous=this.lastCarPoint && this.lastCarPoint.network===car.roadNetwork ? this.lastCarPoint.point : p;
-    this.lastCarPoint={network:car.roadNetwork,point:p};
-    dt=Math.min(.1,Math.max(0,dt));
+    dt=Number.isFinite(dt)?Math.min(.1,Math.max(0,dt)):0;
+    const own={x:p[0],y:p[1],heading:Number.isFinite(car.heading)?car.heading:0,height:Number.isFinite(car.roadHeight)?car.roadHeight:.08,speed:Number.isFinite(carSpeed)?carSpeed:0,peerId:null};
+    const frames=[];
+    const addFrame=(pose,previous)=>{
+      // Teleports and abrupt level changes must not sweep through a district.
+      const distance=previous?Math.hypot(pose.x-previous.x,pose.y-previous.y):0;
+      const allowed=Math.max(12,Math.abs(pose.speed)/3.6*dt*2+6);
+      const before=previous&&Math.abs(pose.height-previous.height)<=1.25&&distance<=allowed?previous:pose;
+      frames.push({current:pose,previous:before});
+    };
+    addFrame(own,this.lastCarPoint?.network===car.roadNetwork?this.lastCarPoint.pose:null);
+    this.lastCarPoint={network:car.roadNetwork,point:p,pose:own};
+    const seenPeers=new Set();
+    for(const peer of (Array.isArray(otherCars)?otherCars:[]).slice(0,8)){
+      if(!peer||typeof peer.peerId!=='string'||!peer.peerId||seenPeers.has(peer.peerId)||
+        ![peer.lat,peer.lng,peer.heading,peer.speed].every(Number.isFinite)||Math.abs(peer.lat)>90||Math.abs(peer.lng)>180)continue;
+      const point=projectCoordinate(peer.lat,peer.lng,car.roadNetwork.center);
+      if(Math.hypot(point[0]-p[0],point[1]-p[1])>500)continue;
+      const pose={x:point[0],y:point[1],heading:peer.heading,height:Number.isFinite(peer.roadHeight)?peer.roadHeight:.08,speed:Math.max(-500,Math.min(500,peer.speed)),peerId:peer.peerId};
+      seenPeers.add(peer.peerId);addFrame(pose,this.peerCarPoses.get(peer.peerId));this.peerCarPoses.set(peer.peerId,pose);
+    }
+    for(const id of this.peerCarPoses.keys())if(!seenPeers.has(id))this.peerCarPoses.delete(id);
     const steer=car.steering ?? 0;
     const sign=Math.abs(steer)>.25 ? Math.sign(steer) : 0;
     this.wiggleTime=Math.max(0,(this.wiggleTime??0)-dt);
     if(sign && this.lastSteerSign && sign!==this.lastSteerSign)this.wiggleTime=1.3;
     if(sign)this.lastSteerSign=sign;
     for(const person of this.people) {
-      if(['idle','chasing'].includes(person.state) && Math.abs(car.speed) > 8) {
-        const heading = car.heading ?? 0;
-        const forward=[Math.sin(heading),Math.cos(heading)];
-        const a=[previous[0]-forward[0]*2.25,previous[1]-forward[1]*2.25];
-        const b=[p[0]+forward[0]*2.25,p[1]+forward[1]*2.25];
-        if(distanceToSegment([person.x,person.y],a,b) < 1.2 && Math.abs(person.height - (car.roadHeight ?? .08)) < .6) {
-          const speed = Math.abs(car.speed) / 3.6;
-          const direction = Math.sign(car.speed) || 1;
-          person.state = 'ragdoll';
-          person.fall = {
-            age: 0,
-            vx: Math.sin(heading) * speed * direction + (person.x - p[0]) * 1.5,
-            vy: Math.min(12, 2 + speed * .16),
-            vz: Math.cos(heading) * speed * direction + (person.y - p[1]) * 1.5
-          };
-          person.recoveryPoint = null;
-          this.message = `${Math.round(Math.abs(car.speed))} km/sa çarpışma: yaya savruldu.`;
+      if(['idle','walking','scatter','chasing','trunk-approach'].includes(person.state)) {
+        let hit=null,source=null;
+        for(const frame of frames){
+          const speed=Math.abs(frame.current.speed);
+          // A summoned pedestrian can still board a slowly moving local car.
+          if(speed<=1||(person.state==='chasing'&&!frame.current.peerId&&speed<8))continue;
+          hit=pedestrianVehicleContact(person,frame.current,frame.previous);
+          if(hit){source=frame.current;break;}
+        }
+        if(hit){
+          const speed=Math.abs(source.speed)/3.6,direction=Math.sign(source.speed)||1;
+          person.x=hit.x;person.y=hit.y;person.state='ragdoll';
+          person.fall={age:0,vx:Math.sin(hit.heading)*speed*direction+hit.normalX*1.5,
+            vy:Math.min(12,1.2+speed*.16),vz:Math.cos(hit.heading)*speed*direction+hit.normalY*1.5};
+          person.recoveryPoint=null;
+          this.impactEvent??={speed:Math.abs(source.speed),personId:person.id,peerId:source.peerId,timestamp:globalThis.performance?.now?.()??Date.now()};
+          this.message=`${Math.round(Math.abs(source.speed))} km/sa çarpışma: yaya savruldu.`;
           continue;
         }
       }
-      if(['idle','walking'].includes(person.state) && Math.abs(carSpeed)>25 && Math.hypot(person.x-p[0],person.y-p[1])<=8) {
+      if(['idle','walking'].includes(person.state) && Math.abs(carSpeed)>25 && Math.hypot(person.x-p[0],person.y-p[1])<=8 && Math.abs(person.height-own.height)<.8) {
         person.state='scatter';
         person.scatterTimer=3;
         person.fleeAngle=(car.heading??0)+Math.PI+(Math.random()*2-1)*(130*Math.PI/180);
@@ -258,7 +300,7 @@ export class Pedestrians {
       }
       if(person.state!=='chasing')continue;
       const dx=p[0]-person.x,dy=p[1]-person.y,distance=Math.hypot(dx,dy);
-      if(distance<2.3 && Math.abs(car.speed)<8) {
+      if(distance<2.3 && Math.abs(car.speed)<8 && Math.abs(person.height-own.height)<.8) {
         if(this.passengers<capacity-1){this.passengers++;person.state='boarded';this.message=`Yolcu bindi · ${this.passengers+1}/${capacity} kişi`;this.boardEvent={lat:person.lat??0,lng:person.lng??0,count:this.passengers+1};}
         else {
           const trunkSlots=new Set(this.people.filter(n=>['trunk-approach','trunk-entering','trunk-rider'].includes(n.state)).map(n=>n.trunkSlot));
@@ -279,6 +321,14 @@ export class Pedestrians {
       // road edges, sidewalk gaps, or nearby NPCs.
       person.x=next[0];person.y=next[1];person.height=height ?? person.height;
       person.heading=direction;person.phase+=dt*11;
+    }
+    // People walking into a parked body stop at its skin, rather than passing
+    // through it. Boarding/chase logic above still runs before this separation.
+    for(const person of this.people)if(['idle','walking','scatter','chasing','trunk-approach'].includes(person.state)){
+      for(const {current} of frames){
+        const contact=pedestrianVehicleContact(person,current);
+        if(contact){person.x=contact.x;person.y=contact.y;}
+      }
     }
     const opening=this.people.some(person=>person.state==='trunk-entering');
     this.trunkOpen=Math.max(0,Math.min(1,(this.trunkOpen??0)+(opening?1:-1)*dt*2));

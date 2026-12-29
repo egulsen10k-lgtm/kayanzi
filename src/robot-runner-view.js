@@ -36,6 +36,7 @@ export function createRobotModel(color = '#1c3fa8') {
   box(head,'neck',.25,.18,.24,0,0,0,steel);
   box(head,'head',.48,.47,.4,0,.29,0,steel);
   box(head,'helmet',.6,.16,.46,0,.55,-.02,body);
+  box(head,'visor',.38,.11,.025,0,.33,.205,cyan);
   const rig={motion,torso,head};
   for(const side of [-1,1]) {
     const label=side<0?'left':'right';

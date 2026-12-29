@@ -1,4 +1,5 @@
 export const CASINO_BOUNDS = Object.freeze({ minX: -13, maxX: 13, minZ: -10, maxZ: 12 });
+export const TABLE_CLEARANCE = 2.3;
 export const CASINO_TABLES = Object.freeze([
   { id: 'blackjack', x: -6, z: -3, label: '21 · Blackjack', playable: true },
   { id: 'roulette', x: 6, z: -3, label: 'Rulet', playable: true },
@@ -25,7 +26,7 @@ export function constrainLobbyPosition(raw, previous = { x: 0, z: 10, heading: 0
   let x = previous.x, z = previous.z;
   for (let step = 1; step <= steps; step++) {
     let nx = previous.x + dx * step / steps, nz = previous.z + dz * step / steps;
-    if (CASINO_TABLES.some(table => Math.hypot(nx - table.x, nz - table.z) < 2.3)) break;
+    if (CASINO_TABLES.some(table => Math.hypot(nx - table.x, nz - table.z) < TABLE_CLEARANCE)) break;
     x = nx; z = nz;
   }
   return { x, z, heading: pose.heading };

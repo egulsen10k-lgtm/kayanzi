@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { createRobotModel } from './robot-runner-view.js';
 import { createCasinoDealer, animateCasinoDealer } from './katlayanzi-dealer.js';
-import { CASINO_TABLES } from './katlayanzi-lobby.js';
+import { CASINO_TABLES, CASINO_BOUNDS, TABLE_CLEARANCE } from './katlayanzi-lobby.js';
 
 const PALETTE=['#2d70a6','#b24b45','#5b8c65','#8a65a2','#d09742','#43908f','#a5a9bc','#c36e96'];
 const SEAT_ANGLES=[.14,.38,.62,.86,1.12,1.32,1.68,1.88].map(n=>n*Math.PI);
@@ -87,8 +87,8 @@ export function moveCasinoWalker(position,input,dt,tables=DEFAULT_HALL_TABLES){
   const x=Number.isFinite(position?.x)?position.x:0,z=Number.isFinite(position?.z)?position.z:10;
   const ix=Number.isFinite(input?.x)?THREE.MathUtils.clamp(input.x,-1,1):0,iz=Number.isFinite(input?.z)?THREE.MathUtils.clamp(input.z,-1,1):0;
   const length=Math.max(1,Math.hypot(ix,iz)),step=3.2*THREE.MathUtils.clamp(Number.isFinite(dt)?dt:0,0,.1);
-  const result={x:THREE.MathUtils.clamp(x+ix/length*step,-13,13),z:THREE.MathUtils.clamp(z+iz/length*step,-10,12),heading:Number.isFinite(position?.heading)?position.heading:0};
-  for(const table of hallTables(tables)){const dx=result.x-table.x,dz=result.z-table.z,d=Math.hypot(dx,dz);if(d<2.65){const nx=d>1e-5?dx/d:0,nz=d>1e-5?dz/d:1;result.x=table.x+nx*2.65;result.z=table.z+nz*2.65;}}
+  const result={x:THREE.MathUtils.clamp(x+ix/length*step,CASINO_BOUNDS.minX,CASINO_BOUNDS.maxX),z:THREE.MathUtils.clamp(z+iz/length*step,CASINO_BOUNDS.minZ,CASINO_BOUNDS.maxZ),heading:Number.isFinite(position?.heading)?position.heading:0};
+  for(const table of hallTables(tables)){const dx=result.x-table.x,dz=result.z-table.z,d=Math.hypot(dx,dz);if(d<TABLE_CLEARANCE){const nx=d>1e-5?dx/d:0,nz=d>1e-5?dz/d:1;result.x=table.x+nx*TABLE_CLEARANCE;result.z=table.z+nz*TABLE_CLEARANCE;}}
   if(ix||iz)result.heading=Math.atan2(ix,iz);
   return result;
 }
@@ -101,17 +101,51 @@ export function nearestCasinoTable(position,tables=DEFAULT_HALL_TABLES){
 export function buildCasinoHall(tables=DEFAULT_HALL_TABLES){
   const root=new THREE.Group();root.name='katlayanzi-walkable-hall';
   const stone=mat('#b4aa91',.1,.7),dark=mat('#143c35'),gold=mat('#c8a45a',.65,.3),wood=mat('#35231c',.15,.4),felt=mat('#146b4c');
-  box(root,'hall-floor',29,.2,26,stone,0,-.13,1);
-  box(root,'hall-carpet',7,.018,24,dark,0,-.015,1);
-  for(const x of [-3.5,3.5])box(root,'carpet-gold-border',.045,.02,24,gold,x,.001,1);
-  box(root,'hall-back-wall',29,7,.25,dark,0,3.4,-11.5);
-  for(const x of [-14.4,14.4])box(root,'hall-side-wall',.25,7,26,dark,x,3.4,1);
-  for(const x of [-14,-7,0,7,14]){box(root,'hall-roof-beam',.14,.18,26,gold,x,7,1);for(const z of [-11,...(Math.abs(x)===14?[12]:[])])box(root,'hall-column',.24,7,.24,gold,x,3.4,z);}
+  box(root,'hall-floor',26,.2,22,stone,0,-.13,1);
+  box(root,'hall-carpet',7,.018,22,dark,0,-.015,1);
+  for(const x of [-3.5,3.5])box(root,'carpet-gold-border',.045,.02,22,gold,x,.001,1);
+  box(root,'hall-back-wall',26,7,.2,dark,0,3.4,CASINO_BOUNDS.minZ);
+  for(const x of [CASINO_BOUNDS.minX,CASINO_BOUNDS.maxX])box(root,'hall-side-wall',.2,7,22,dark,x,3.4,1);
+  for(const x of [-13,-6.5,0,6.5,13]){box(root,'hall-roof-beam',.14,.18,22,gold,x,7,1);for(const z of [CASINO_BOUNDS.minZ,...(Math.abs(x)===13?[CASINO_BOUNDS.maxZ]:[])])box(root,'hall-column',.24,7,.24,gold,x,3.4,z);}
   const glass=new THREE.MeshPhysicalMaterial({color:'#b7dfdf',transparent:true,opacity:.11,roughness:.1,side:THREE.DoubleSide,depthWrite:false});
-  for(let z=-10;z<12;z+=4){box(root,'hall-sunroof-frame',29,.15,.15,gold,0,7,z);box(root,'hall-glass-sunroof',28.7,.025,3.85,glass,0,7.1,z+2);}
-  const welcome=makeLabel('KATLAYANZI');if(welcome){welcome.name='hall-welcome-sign';welcome.scale.set(8,1.8,1);welcome.position.set(0,4.8,-11.2);root.add(welcome);}
+  for(let z=-10;z<12;z+=4){box(root,'hall-sunroof-frame',26,.15,.15,gold,0,7,z);box(root,'hall-glass-sunroof',25.7,.025,3.85,glass,0,7.1,z+2);}
+  const welcome=makeLabel('KATLAYANZI');if(welcome){welcome.name='hall-welcome-sign';welcome.scale.set(8,1.8,1);welcome.position.set(0,4.8,CASINO_BOUNDS.minZ+.2);root.add(welcome);}
   const wallPanel=mat('#203d35'),lamp=mat('#e4c578',.4,.35);lamp.emissive.set('#e4b968');lamp.emissiveIntensity=.55;
-  for(const x of [-11,-6,0,6,11]){box(root,'hall-wall-panel',3.4,3.8,.12,wallPanel,x,2.6,-11.30);box(root,'hall-wall-light',.13,1.4,.13,lamp,x,3,-11.18);}
+  for(const x of [-11,-5.5,0,5.5,11]){box(root,'hall-wall-panel',3.2,3.8,.12,wallPanel,x,2.6,CASINO_BOUNDS.minZ+.18);box(root,'hall-wall-light',.13,1.4,.13,lamp,x,3,CASINO_BOUNDS.minZ+.32);}
+
+  // Visible Guardrails along clamp boundaries (x=±13, z=-10, z=12 with entrance gap)
+  const postGeom = new THREE.CylinderGeometry(.04, .04, .9, 12);
+  const ropeGeom = new THREE.CylinderGeometry(.018, .018, 4, 8);
+  ropeGeom.rotateX(Math.PI / 2);
+  const addGuardrailSegment = (x1, z1, x2, z2) => {
+    const dist = Math.hypot(x2 - x1, z2 - z1);
+    const cx = (x1 + x2) / 2, cz = (z1 + z2) / 2;
+    const angle = Math.atan2(x2 - x1, z2 - z1);
+    const post1 = mesh(root, 'hall-guardrail-post', postGeom, gold, x1, .45, z1);
+    const post2 = mesh(root, 'hall-guardrail-post', postGeom, gold, x2, .45, z2);
+    const rope = mesh(root, 'hall-guardrail-rope', new THREE.CylinderGeometry(.018, .018, dist, 8), gold, cx, .85, cz);
+    rope.rotation.y = angle; rope.rotation.z = Math.PI / 2;
+  };
+  // Left wall guardrail
+  for (let z = CASINO_BOUNDS.minZ; z < CASINO_BOUNDS.maxZ; z += 4) {
+    addGuardrailSegment(CASINO_BOUNDS.minX, z, CASINO_BOUNDS.minX, Math.min(CASINO_BOUNDS.maxZ, z + 4));
+  }
+  // Right wall guardrail
+  for (let z = CASINO_BOUNDS.minZ; z < CASINO_BOUNDS.maxZ; z += 4) {
+    addGuardrailSegment(CASINO_BOUNDS.maxX, z, CASINO_BOUNDS.maxX, Math.min(CASINO_BOUNDS.maxZ, z + 4));
+  }
+  // Back wall guardrail
+  for (let x = CASINO_BOUNDS.minX; x < CASINO_BOUNDS.maxX; x += 4.3) {
+    addGuardrailSegment(x, CASINO_BOUNDS.minZ, Math.min(CASINO_BOUNDS.maxX, x + 4.3), CASINO_BOUNDS.minZ);
+  }
+  // Front wall guardrail with entrance corridor opening [-2.5, 2.5]
+  for (let x = CASINO_BOUNDS.minX; x < -2.5; x += 3.5) {
+    addGuardrailSegment(x, CASINO_BOUNDS.maxZ, Math.min(-2.5, x + 3.5), CASINO_BOUNDS.maxZ);
+  }
+  for (let x = 2.5; x < CASINO_BOUNDS.maxX; x += 3.5) {
+    addGuardrailSegment(x, CASINO_BOUNDS.maxZ, Math.min(CASINO_BOUNDS.maxX, x + 3.5), CASINO_BOUNDS.maxZ);
+  }
+
   const ambientGuests=[];
   const validTables=hallTables(tables);
   for(const table of validTables){
@@ -120,6 +154,8 @@ export function buildCasinoHall(tables=DEFAULT_HALL_TABLES){
     mesh(group,'table-wood-rim',new THREE.CylinderGeometry(2.1,2.1,.2,40),wood,0,1.18,0);
     mesh(group,'table-felt',new THREE.CylinderGeometry(1.96,1.96,.035,40),table.playable?felt:dark,0,1.30,0);
     const stripe=mesh(group,'table-gold-edge',new THREE.TorusGeometry(1.98,.025,6,40),gold,0,1.33,0);stripe.rotation.x=Math.PI/2;
+    // Visible table rail ring at exactly TABLE_CLEARANCE radius
+    const tableRail=mesh(group,'hall-table-rail',new THREE.TorusGeometry(TABLE_CLEARANCE,.04,8,48),gold,0,.45,0);tableRail.rotation.x=Math.PI/2;
     const label=makeLabel(table.label||table.id);if(label){label.name='hall-table-label';label.position.set(0,3.05,0);label.scale.set(3.25,.72,1);group.add(label);}
     for(let i=0;i<4;i++){const a=i*Math.PI/2,chair=new THREE.Group();chair.name='hall-chair';chair.position.set(Math.sin(a)*2.6,0,Math.cos(a)*2.6);chair.rotation.y=a;group.add(chair);box(chair,'chair-seat',.8,.15,.7,dark,0,.62,0);box(chair,'chair-back',.8,.85,.12,wood,0,1,-.3);for(const x of [-.29,.29])for(const z of [-.2,.2])box(chair,'chair-leg',.06,.6,.06,gold,x,.3,z);}
     if(table.id==='roulette'){const wheel=makeWheel(group);wheel.scale.setScalar(.85);wheel.position.set(0,1.4,0);}

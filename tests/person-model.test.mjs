@@ -23,7 +23,11 @@ test('adult appearance variants keep the same instancing topology and expose tin
    assert.deepEqual(meshNames(person),meshNames(variants[0]));
    assert.equal(person.userData.partColors.eye,`#${person.getObjectByName('eye').material.color.getHexString()}`);
    assert.ok(person.getObjectByName('earring'));
+   for(const name of ['neck','collar','long-blonde-hair-volume','eye-white','hand-left','hand-right','shoe-sole']) {
+     assert.ok(person.getObjectByName(name),`variant ${person.userData.style} has ${name}`);
+   }
  }
+ assert.ok(meshNames(variants[0]).length <= 45, 'part count stays bounded');
  assert.notEqual(variants[1].userData.partColors['long-blonde-hair'],variants[0].userData.partColors['long-blonde-hair']);
  assert.notEqual(variants[2].userData.partColors.head,variants[0].userData.partColors.head);
  for(const person of variants.slice(3)) {
